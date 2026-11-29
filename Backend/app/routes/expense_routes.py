@@ -433,7 +433,7 @@ def approve_expense_record(
     approval: ExpenseApprove | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN)
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
     ),
     scope: dict = Depends(get_tenant_scope),
 ):
@@ -500,7 +500,7 @@ def reject_expense_record(
     expense_id: int = Path(..., gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN)
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
     ),
     scope: dict = Depends(get_tenant_scope),
 ):
