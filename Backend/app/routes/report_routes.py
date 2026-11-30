@@ -34,6 +34,11 @@ from app.config.company_config import (
 )
 from app.utils.department_utils import department_tokens_lower, department_token_regex_pattern
 from app.crud.leave_calendar_crud import list_holidays
+from app.services.performance_report_service import (
+    build_report_data,
+    previous_month_period,
+    send_previous_month_reports_for_company,
+)
 
 router = APIRouter(prefix="/reports", tags=["Reports"])
 
@@ -1089,8 +1094,13 @@ def generate_csv_export(data: List[dict], start_date: str, end_date: str, employ
     )
 
 
-def generate_pdf_export(data: List[dict], start_date: str, end_date: str, employee_id: Optional[str]) -> StreamingResponse:
-    """Generate PDF export with comprehensive performance data"""
+def build_performance_pdf_buffer(
+    data: List[dict],
+    start_date: str,
+    end_date: str,
+    employee_id: Optional[str],
+) -> io.BytesIO:
+    """Build a performance-report PDF and return the buffer (also used for email)."""
     
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=18)
@@ -1380,11 +1390,14 @@ def generate_pdf_export(data: List[dict], start_date: str, end_date: str, employ
     
     # Build PDF
     doc.build(elements)
-    
-    # Prepare response
     buffer.seek(0)
+    return buffer
+
+
+def generate_pdf_export(data: List[dict], start_date: str, end_date: str, employee_id: Optional[str]) -> StreamingResponse:
+    """Generate PDF export with comprehensive performance data"""
+    buffer = build_performance_pdf_buffer(data, start_date, end_date, employee_id)
     filename = f"performance_report_{start_date}_to_{end_date}.pdf"
-    
     return StreamingResponse(
         buffer,
         media_type="application/pdf",
@@ -1437,25 +1450,11 @@ async def export_previous_month_performance_report(
         # --------------------------------------------------
         # 2. Calculate previous month
         # --------------------------------------------------
-        if today.month == 1:
-            report_month = 12
-            report_year = today.year - 1
-        else:
-            report_month = today.month - 1
-            report_year = today.year
-
-        start = datetime(report_year, report_month, 1)
-
-        current_month_start = datetime(
-            today.year,
-            today.month,
-            1
-        )
-
-        end = current_month_start - timedelta(seconds=1)
-
-        start_date_str = start.strftime("%Y-%m-%d")
-        end_date_str = end.strftime("%Y-%m-%d")
+        period = previous_month_period(today)
+        start = period.start
+        end = period.end
+        start_date_str = period.start_date_str
+        end_date_str = period.end_date_str
 
         # --------------------------------------------------
         # 3. Validate format
@@ -1570,258 +1569,12 @@ async def export_previous_month_performance_report(
                 detail="No eligible employees found for previous month report."
             )
 
-        # --------------------------------------------------
-        # 8. Holiday calculation
-        # --------------------------------------------------
-        period_start = start.date()
-        period_end = end.date()
-
-        holiday_dates = {
-            h.date
-            for h in list_holidays(
-                db,
-                company_id=int(scope["company_id"]),
-                start=period_start,
-                end=period_end,
-            )
-        }
-
-        total_working_days = 0
-        company_holiday_days = 0
-        weekend_holiday_days = 0
-
-        current_day = period_start
-
-        while current_day <= period_end:
-
-            if current_day.weekday() >= 5:
-                weekend_holiday_days += 1
-
-            elif current_day in holiday_dates:
-                company_holiday_days += 1
-
-            else:
-                total_working_days += 1
-
-            current_day += timedelta(days=1)
-
-        late_cutoff = datetime.strptime(
-            "09:30",
-            "%H:%M"
-        ).time()
-
-        early_cutoff = datetime.strptime(
-            "18:00",
-            "%H:%M"
-        ).time()
-
-        # --------------------------------------------------
-        # 9. Generate report data
-        # --------------------------------------------------
-        report_data = []
-
-        for emp in employees:
-
-            # ---------------- Attendance ----------------
-            attendance_records = db.query(Attendance).filter(
-                Attendance.user_id == emp.user_id,
-                Attendance.company_id == int(
-                    scope["company_id"]
-                ),
-                Attendance.check_in >= start,
-                Attendance.check_in <= end
-            ).all()
-
-            working_day_records = [
-                att
-                for att in attendance_records
-                if att.check_in
-                and _is_report_working_day(
-                    att.check_in.date(),
-                    holiday_dates
-                )
-            ]
-
-            attendance_days = len({
-                att.check_in.date()
-                for att in working_day_records
-            })
-
-            attendance_score = (
-                round(
-                    (attendance_days / total_working_days) * 100
-                )
-                if total_working_days > 0
-                else 0
-            )
-
-            late_count = sum(
-                1
-                for att in working_day_records
-                if att.check_in.time() > late_cutoff
-            )
-
-            early_departure_count = sum(
-                1
-                for att in working_day_records
-                if att.check_out
-                and att.check_out.time() < early_cutoff
-            )
-
-            # ---------------- Tasks ----------------
-            tasks = db.query(Task).filter(
-                Task.assigned_to == emp.user_id,
-                Task.company_id == int(
-                    scope["company_id"]
-                ),
-            ).all()
-
-            total_tasks = len(tasks)
-
-            pending_tasks = sum(
-                1 for t in tasks
-                if t.status == TaskStatus.PENDING.value
-            )
-
-            in_progress_tasks = sum(
-                1 for t in tasks
-                if t.status == TaskStatus.IN_PROGRESS.value
-            )
-
-            completed_tasks = sum(
-                1 for t in tasks
-                if t.status == TaskStatus.COMPLETED.value
-            )
-
-            task_completion_rate = (
-                round(
-                    (completed_tasks / total_tasks) * 100
-                )
-                if total_tasks > 0
-                else 0
-            )
-
-            # ---------------- Leaves ----------------
-            leaves = db.query(Leave).filter(
-                Leave.user_id == emp.user_id,
-                Leave.company_id == int(
-                    scope["company_id"]
-                ),
-                Leave.start_date >= start,
-                Leave.end_date <= end
-            ).all()
-
-            total_leaves = len(leaves)
-
-            approved_leaves = sum(
-                1 for l in leaves
-                if l.status == "approved"
-            )
-
-            pending_leaves = sum(
-                1 for l in leaves
-                if l.status == "pending"
-            )
-
-            rejected_leaves = sum(
-                1 for l in leaves
-                if l.status == "rejected"
-            )
-
-            leave_types = {}
-
-            for leave in leaves:
-
-                leave_type = (
-                    leave.leave_type
-                    or "unspecified"
-                )
-
-                leave_types[leave_type] = (
-                    leave_types.get(
-                        leave_type,
-                        0
-                    ) + 1
-                )
-
-            total_leave_days = sum(
-                (
-                    l.end_date - l.start_date
-                ).days + 1
-                for l in leaves
-                if l.status == "approved"
-            )
-
-            # ---------------- Performance ----------------
-            performance_score = round(
-                (
-                    attendance_score
-                    + task_completion_rate
-                ) / 2
-            )
-
-            report_data.append({
-                "employee_id": (
-                    emp.employee_id
-                    or str(emp.user_id)
-                ),
-                "name": emp.name,
-                "email": emp.email,
-                "department": (
-                    emp.department or "N/A"
-                ),
-                "designation": (
-                    emp.designation or "N/A"
-                ),
-                "role": (
-                    emp.role.value
-                    if hasattr(emp.role, "value")
-                    else str(emp.role)
-                ),
-
-                "working_days": total_working_days,
-                "company_holiday_days":
-                    company_holiday_days,
-                "weekend_holiday_days":
-                    weekend_holiday_days,
-                "attendance_days":
-                    attendance_days,
-                "attendance_score":
-                    attendance_score,
-                "late_arrivals":
-                    late_count,
-                "early_departures":
-                    early_departure_count,
-                "absent_days":
-                    total_working_days
-                    - attendance_days,
-
-                "total_tasks": total_tasks,
-                "completed_tasks":
-                    completed_tasks,
-                "pending_tasks":
-                    pending_tasks,
-                "in_progress_tasks":
-                    in_progress_tasks,
-                "task_completion_rate":
-                    task_completion_rate,
-
-                "total_leaves":
-                    total_leaves,
-                "approved_leaves":
-                    approved_leaves,
-                "pending_leaves":
-                    pending_leaves,
-                "rejected_leaves":
-                    rejected_leaves,
-                "total_leave_days":
-                    total_leave_days,
-                "leave_types":
-                    leave_types,
-
-                "performance_score":
-                    performance_score,
-            })
+        report_data = build_report_data(
+            db,
+            employees,
+            int(scope["company_id"]),
+            period,
+        )
 
         # --------------------------------------------------
         # 10. Generate PDF / CSV
@@ -1862,6 +1615,49 @@ async def export_previous_month_performance_report(
                 f"performance report: {str(e)}"
             )
         )
+
+
+@router.post("/send-previous-month-emails")
+async def send_previous_month_performance_emails(
+    employee_id: Optional[str] = Query(
+        None,
+        description="Send only this employee ID. Leave blank for all non-admin employees.",
+    ),
+    force: bool = Query(
+        False,
+        description="Ignore the 5th-of-month gate and resend already-sent reports.",
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
+    scope: dict = Depends(get_tenant_scope),
+):
+    """
+    Email last month's individual performance PDF to non-admin employees.
+
+    Admins never receive this email. SMTP is used only in production;
+    other environments log a dry run.
+
+    Automatic sending is done by production cron calling
+    `python -m app.jobs.send_monthly_performance_reports` on the 5th.
+    This endpoint is for HR/Admin to send or resend for the current company.
+    """
+    result = send_previous_month_reports_for_company(
+        db,
+        company_id=int(scope["company_id"]),
+        employee_id=employee_id,
+        force=force,
+    )
+    return {
+        "report_month": result.report_month,
+        "report_year": result.report_year,
+        "dry_run": result.dry_run,
+        "sent": result.sent,
+        "skipped": result.skipped,
+        "failed": result.failed,
+        "details": result.details,
+        "triggered_by": current_user.employee_id or current_user.user_id,
+    }
+
 
 @router.get("/task-management")
 async def export_task_management_report(

@@ -37,6 +37,7 @@ from app.db.models import (  # noqa: F401
     expense,
     vendor,
     expense_document,
+    performance_report_email_log,
 )
 
 from app.db.models.vendor import Vendor

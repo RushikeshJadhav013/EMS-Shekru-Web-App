@@ -33,6 +33,7 @@ from app.db.models.wfh_request import WFHRequest
 from app.db.models.expense import Expense
 from app.db.models.expense_document import ExpenseDocument
 from app.db.models.vendor import Vendor
+from app.db.models.performance_report_email_log import PerformanceReportEmailLog
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
