@@ -630,3 +630,39 @@ class AdminUpdate(BaseModel):
         if not re.match(r'^\d{4}-\d{4}-\d{4}$', v):
             raise ValueError('Invalid Aadhar card format. Expected format: 1234-5678-9012')
         return v
+
+
+class EmployeeEmailRequest(BaseModel):
+    recipient_ids: List[int] = Field(
+        ...,
+        min_length=1,
+        description="List of employee user IDs"
+    )
+    subject: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="Email subject"
+    )
+    message: str = Field(
+        ...,
+        min_length=1,
+        description="Email message"
+    )
+
+    @field_validator("recipient_ids")
+    @classmethod
+    def validate_recipient_ids(cls, value):
+        if any(user_id <= 0 for user_id in value):
+            raise ValueError("Recipient IDs must be positive integers")
+
+        # Remove duplicate IDs while preserving order
+        return list(dict.fromkeys(value))
+
+    @field_validator("subject", "message")
+    @classmethod
+    def validate_text_fields(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("This field cannot be empty")
+        return value

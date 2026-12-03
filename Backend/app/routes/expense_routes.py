@@ -157,7 +157,7 @@ def create_expense_record(
 def list_expenses(
     db: Session = Depends(get_db),
     current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN)
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
     ),
     scope: dict = Depends(get_tenant_scope),
 ):
@@ -191,11 +191,11 @@ def get_expense_record(
     expense_id: int = Path(..., gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN)
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
     ),
     scope: dict = Depends(get_tenant_scope),
 ):
-    expense = get_expense(
+    expense = get_expense(       
         db=db,
         expense_id=expense_id,
         company_id=get_company_id(scope),

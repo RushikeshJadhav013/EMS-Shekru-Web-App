@@ -1,3 +1,6 @@
+from app.services.email_service import send_employee_email
+from app.db.models.project import Project
+from app.db.models.project_member import ProjectMember
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -10,6 +13,7 @@ from app.schemas.user_schema import (
     UpdateRoleSchema,
     UpdateStatusSchema,
     BulkUpdateStatusSchema,
+    EmployeeEmailRequest,
     validate_employment_dates,
     EMPLOYMENT_DATE_ORDER_MESSAGE,
     user_validation_error_message,
@@ -129,7 +133,105 @@ def _sanitize_users_response(payload: Union[User, List[User]]) -> Union[dict, Li
         return [_sanitize_user_record(item) for item in payload]
     return _sanitize_user_record(payload)
 
+def _get_email_eligible_recipients(
+    db: Session,
+    current_user: User,
+    scope: dict,
+    project_id: Optional[int] = None,
+):
+    """
+    Return eligible active recipients for Admin/HR.
+    Admin: HR, Manager, Team Lead, Employee
+    HR: Manager, Team Lead, Employee
+    """
 
+    if current_user.role == RoleEnum.ADMIN:
+        allowed_roles = {
+            RoleEnum.HR,
+            RoleEnum.MANAGER,
+            RoleEnum.TEAM_LEAD,
+            RoleEnum.EMPLOYEE,
+        }
+    elif current_user.role == RoleEnum.HR:
+        allowed_roles = {
+            RoleEnum.MANAGER,
+            RoleEnum.TEAM_LEAD,
+            RoleEnum.EMPLOYEE,
+        }
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Admin and HR can access email recipients",
+        )
+
+    # Existing company/branch scoped employee list
+    employees = list_users_scoped(
+        db,
+        scope["company_id"],
+        scope.get("branch_id"),
+    )
+
+    employees = [
+        employee
+        for employee in employees
+        if employee.user_id != current_user.user_id
+        and employee.role in allowed_roles
+        and employee.is_active is True
+        and not is_ex_employee(employee)
+        and employee.email
+    ]
+
+    # Optional project-wise filtering
+    if project_id is not None:
+        project = (
+            db.query(Project)
+            .filter(
+                Project.project_id == project_id,
+                Project.company_id == scope["company_id"],
+                Project.is_active.is_(True),
+            )
+            .first()
+        )
+
+        if not project:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Active project not found in your company",
+            )
+
+        if (
+            scope.get("branch_id") is not None
+            and project.branch_id != scope.get("branch_id")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Project not found in your branch",
+            )
+
+        eligible_ids = {employee.user_id for employee in employees}
+
+        member_ids = {
+            row[0]
+            for row in (
+                db.query(ProjectMember.user_id)
+                .filter(
+                    ProjectMember.project_id == project_id,
+                    ProjectMember.is_active.is_(True),
+                    ProjectMember.removed_at.is_(None),
+                    ProjectMember.user_id.in_(eligible_ids),
+                )
+                .distinct()
+                .all()
+            )
+        } if eligible_ids else set()
+
+        employees = [
+            employee
+            for employee in employees
+            if employee.user_id in member_ids
+        ]
+
+    return employees
 
 def _find_phone_conflict(
     db: Session,
@@ -183,6 +285,110 @@ def _normalize_optional_phone_form(
 
 
 router = APIRouter(prefix="/employees", tags=["Employees"])
+
+@router.get("/email/recipients", summary="Get employees available for email")
+def get_email_recipients(
+    project_id: Optional[int] = Query(
+        None,
+        description="Optional project ID to filter active project members",
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    employees = _get_email_eligible_recipients(
+        db=db,
+        current_user=current_user,
+        scope=scope,
+        project_id=project_id,
+    )
+
+    return {
+        "total": len(employees),
+        "recipients": [
+            {
+                "user_id": employee.user_id,
+                "name": employee.name,
+                "email": employee.email,
+                "role": employee.role.value
+                if hasattr(employee.role, "value")
+                else employee.role,
+                "department": employee.department,
+                "designation": employee.designation,
+            }
+            for employee in employees
+        ],
+    }
+
+
+@router.post("/send-email", summary="Send email to selected employees")
+def send_email_to_employees(
+    payload: EmployeeEmailRequest,
+    project_id: Optional[int] = Query(
+        None,
+        description="Optional project ID to restrict recipients"
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    # Get recipients allowed for the logged-in Admin/HR
+    eligible_employees = _get_email_eligible_recipients(
+        db=db,
+        current_user=current_user,
+        scope=scope,
+        project_id=project_id,
+    )
+
+    eligible_by_id = {
+        employee.user_id: employee
+        for employee in eligible_employees
+    }
+
+    requested_ids = payload.recipient_ids
+
+    # Validate all recipient IDs before sending any email
+    invalid_ids = [
+        user_id for user_id in requested_ids
+        if user_id not in eligible_by_id
+    ]
+
+    if invalid_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "message": "You are not allowed to send email to these recipients",
+                "invalid_recipient_ids": invalid_ids,
+            },
+        )
+
+    sent_ids = []
+    failed_ids = []
+
+    # Send a separate email to each recipient
+    for user_id in requested_ids:
+        employee = eligible_by_id[user_id]
+
+        success = send_employee_email(
+            email=employee.email,
+            subject=payload.subject,
+            message=payload.message,
+        )
+
+        if success:
+            sent_ids.append(user_id)
+        else:
+            failed_ids.append(user_id)
+
+    return {
+        "message": "Email sending process completed",
+        "total_recipients": len(requested_ids),
+        "sent_count": len(sent_ids),
+        "failed_count": len(failed_ids),
+        "sent_recipient_ids": sent_ids,
+        "failed_recipient_ids": failed_ids,
+    }
+
 
 # ✅ Public: Register a new employee
 @router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
