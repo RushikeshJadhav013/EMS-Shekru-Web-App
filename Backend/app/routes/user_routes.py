@@ -32,6 +32,7 @@ from app.crud.user_crud import (
     get_user_scoped,
     export_users_pdf,
     export_users_csv,
+    resolve_joining_period_bounds,
 )
 from app.db.database import get_db
 from app.dependencies import require_roles, get_current_user, get_tenant_scope
@@ -130,6 +131,57 @@ def _sanitize_users_response(payload: Union[User, List[User]]) -> Union[dict, Li
 
 
 
+def _find_phone_conflict(
+    db: Session,
+    digits: str,
+    exclude_user_id: Optional[int] = None,
+    label: str = "Phone number",
+) -> Optional[str]:
+    """Return a conflict message if digits match any User/SuperAdmin/Company/Branch phone."""
+    existing_user = get_user_by_phone(db, digits)
+    if existing_user and (exclude_user_id is None or existing_user.user_id != exclude_user_id):
+        return f"{label} already exists. Please enter a unique phone number."
+    if db.query(SuperAdmin).filter(SuperAdmin.contact_no == digits).first():
+        return f"{label} is already used by a super admin."
+    if db.query(Company).filter(Company.contact_number == digits).first():
+        return f"{label} is already used by a company."
+    if db.query(CompanyBranch).filter(CompanyBranch.contact_number == digits).first():
+        return f"{label} is already used by a company branch."
+    return None
+
+
+def _ensure_phone_available(
+    db: Session,
+    digits: str,
+    exclude_user_id: Optional[int] = None,
+    label: str = "Phone number",
+) -> None:
+    """Raise HTTP 409 when a phone number is already in use."""
+    conflict = _find_phone_conflict(
+        db, digits, exclude_user_id=exclude_user_id, label=label
+    )
+    if conflict:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=conflict)
+
+
+def _normalize_optional_phone_form(
+    value: Optional[str],
+    *,
+    field_label: str = "Phone number",
+    require_valid_format: bool = False,
+) -> Optional[str]:
+    """Normalize form phone input; optionally validate 10-digit [6-9] format."""
+    if value is None or not str(value).strip():
+        return None
+    digits = re.sub(r"[^0-9]", "", str(value).strip())
+    if require_valid_format and not re.fullmatch(r"[6-9]\d{9}", digits):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_label} must be exactly 10 digits and start with 6, 7, 8, or 9",
+        )
+    return digits
+
+
 router = APIRouter(prefix="/employees", tags=["Employees"])
 
 # ✅ Public: Register a new employee
@@ -141,6 +193,7 @@ def register_employee(
     department: Optional[str] = Form(None),
     designation: Optional[str] = Form(None),
     phone: Optional[str] = Form(None),
+    alternate_phone: Optional[str] = Form(None),
     address: Optional[str] = Form(None),
     role: Optional[RoleEnum] = Form(RoleEnum.EMPLOYEE),
     # Make gender mandatory on user registration
@@ -213,45 +266,23 @@ def register_employee(
             detail=f"Employee already exists with ID '{employee_id}'",
         )
 
-    # Check for duplicate phone number
-    if phone and phone.strip():
-        normalized_phone = re.sub(r'[^0-9]', '', phone.strip())
-        existing_phone = get_user_by_phone(db, normalized_phone)
-        if existing_phone:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number already exists. Please enter a unique phone number.",
-            )
-        existing_super_admin_contact = (
-            db.query(SuperAdmin)
-            .filter(SuperAdmin.contact_no == normalized_phone)
-            .first()
+    # Check for duplicate phone number and alternate phone number
+    normalized_phone = _normalize_optional_phone_form(phone, field_label="Phone number")
+    if normalized_phone:
+        _ensure_phone_available(db, normalized_phone, label="Phone number")
+
+    normalized_alt_phone = _normalize_optional_phone_form(
+        alternate_phone, field_label="Alternate phone number"
+    )
+    if normalized_phone and normalized_alt_phone and normalized_phone == normalized_alt_phone:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Alternate phone number cannot be the same as primary phone number",
         )
-        if existing_super_admin_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a super admin.",
-            )
-        existing_company_contact = (
-            db.query(Company)
-            .filter(Company.contact_number == normalized_phone)
-            .first()
+    if normalized_alt_phone:
+        _ensure_phone_available(
+            db, normalized_alt_phone, label="Alternate phone number"
         )
-        if existing_company_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company.",
-            )
-        existing_branch_contact = (
-            db.query(CompanyBranch)
-            .filter(CompanyBranch.contact_number == normalized_phone)
-            .first()
-        )
-        if existing_branch_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company branch.",
-            )
 
     if pan_card:
         duplicate_pan = get_user_by_pan_card(db, pan_card)
@@ -306,6 +337,7 @@ def register_employee(
         department=department_normalized,
         designation=designation,
         phone=phone,
+        alternate_phone=alternate_phone,
         address=address,
         role=role,
         gender=gender_value,
@@ -342,6 +374,9 @@ def register_employee(
 # @router.get("/", response_model=List[UserOut])
 # def get_all_employees(
 #     db: Session = Depends(get_db),
+
+
+
 #     _: RoleEnum = Depends(require_roles([RoleEnum.ADMIN, RoleEnum.HR])),
 #     search: Optional[str] = Query(None, description="Search by name, email or department"),
 #     department: Optional[str] = Query(None, description="Filter by department"),
@@ -376,7 +411,19 @@ def get_all_employees_public(
     is_active: Literal["true", "false", "all", "ex-employee"] = Query(
         "all",
         description="Filter by status: 'true', 'false', 'ex-employee', or 'all' (default)",
-    )
+    ),
+    joining_month: Optional[int] = Query(
+        None,
+        ge=1,
+        le=12,
+        description="Filter joinees by specific month (1-12)",
+    ),
+    joining_year: Optional[int] = Query(
+        None,
+        ge=2000,
+        le=2099,
+        description="Filter joinees by 4-digit year (defaults to current year when joining_month is provided)",
+    ),
 ):
     """
     Get all employees with role-based access control.
@@ -494,6 +541,16 @@ def get_all_employees_public(
             if not is_ex_employee(emp) and getattr(emp, "is_active", True) == is_active_bool
         ]
 
+    # Apply joinee month/year filter
+    joining_bounds = resolve_joining_period_bounds(joining_month, joining_year)
+    if joining_bounds is not None:
+        join_start, join_end = joining_bounds
+        employees = [
+            emp for emp in employees
+            if getattr(emp, "joining_date", None) is not None
+            and join_start <= emp.joining_date.replace(tzinfo=None) < join_end
+        ]
+
     return _sanitize_users_response(employees)
 
 
@@ -548,6 +605,7 @@ def update_employee(
     department: Optional[str] = Form(None),
     designation: Optional[str] = Form(None),
     phone: Optional[str] = Form(None),
+    alternate_phone: Optional[str] = Form(None),
     address: Optional[str] = Form(None),
     role: Optional[RoleEnum] = Form(RoleEnum.EMPLOYEE),
     gender: str = Form(...),
@@ -612,50 +670,33 @@ def update_employee(
         )
 
     # Validate phone format and check for duplicate phone number (excluding current employee)
-    digits = None
-    if phone and phone.strip():
-        digits = re.sub(r'[^0-9]', '', phone)
-        if not re.fullmatch(r'[6-9]\d{9}', digits):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Phone number must be exactly 10 digits and start with 6, 7, 8, or 9",
-            )
-        existing_phone = get_user_by_phone(db, digits)
-        if existing_phone and existing_phone.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number already exists. Please enter a unique phone number.",
-            )
-        existing_super_admin_contact = (
-            db.query(SuperAdmin)
-            .filter(SuperAdmin.contact_no == digits)
-            .first()
+    digits = _normalize_optional_phone_form(
+        phone, field_label="Phone number", require_valid_format=True
+    )
+    if digits:
+        _ensure_phone_available(
+            db, digits, exclude_user_id=user_id, label="Phone number"
         )
-        if existing_super_admin_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a super admin.",
-            )
-        existing_company_contact = (
-            db.query(Company)
-            .filter(Company.contact_number == digits)
-            .first()
+
+    alt_digits: Optional[str] = None
+    if alternate_phone is not None:
+        alt_digits = _normalize_optional_phone_form(
+            alternate_phone,
+            field_label="Alternate phone number",
+            require_valid_format=True,
         )
-        if existing_company_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company.",
+        if alt_digits:
+            _ensure_phone_available(
+                db, alt_digits, exclude_user_id=user_id, label="Alternate phone number"
             )
-        existing_branch_contact = (
-            db.query(CompanyBranch)
-            .filter(CompanyBranch.contact_number == digits)
-            .first()
+
+    effective_primary = digits if digits is not None else _normalize_optional_phone_form(phone)
+    effective_alt = alt_digits if alternate_phone is not None else employee.alternate_phone
+    if effective_primary and effective_alt and effective_primary == effective_alt:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Alternate phone number cannot be the same as primary phone number",
         )
-        if existing_branch_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company branch.",
-            )
     # Validate address (no emojis)
     if address and address.strip():
         addr = address.strip()
@@ -727,6 +768,8 @@ def update_employee(
     employee.designation = designation
     # store normalized digits if provided
     employee.phone = digits if digits is not None else phone
+    if alternate_phone is not None:
+        employee.alternate_phone = alt_digits
     employee.address = address
     
     # ✅ Only Admin/HR can change roles with restrictions
@@ -953,6 +996,20 @@ def _validate_export_target_user(
         )
 
 
+def _joining_filename_part(
+    joining_month: Optional[int],
+    joining_year: Optional[int],
+) -> Optional[str]:
+    """Build export filename segment for an active joinee filter."""
+    bounds = resolve_joining_period_bounds(joining_month, joining_year)
+    if bounds is None:
+        return None
+    start_dt, _ = bounds
+    if joining_month is not None:
+        return f"joinee_{start_dt.year}_{joining_month:02d}"
+    return f"joinee_{start_dt.year}"
+
+
 @router.get("/export/pdf", summary="Download user details as PDF with optional filters")
 def download_users_pdf(
     user_id: Optional[int] = Query(None, description="Export a single employee by user ID"),
@@ -963,6 +1020,8 @@ def download_users_pdf(
     role: Optional[str] = Query(None, description="Filter by role (e.g., ADMIN, HR, MANAGER, EMPLOYEE)"),
     designation: Optional[str] = Query(None, description="Filter by designation"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
+    joining_month: Optional[int] = Query(None, ge=1, le=12, description="Filter joinees by specific month (1-12)"),
+    joining_year: Optional[int] = Query(None, ge=2000, le=2099, description="Filter joinees by 4-digit year (defaults to current year when joining_month is provided)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
@@ -1045,6 +1104,8 @@ def download_users_pdf(
             exclude_roles=exclude_roles,
             company_id=scope["company_id"],
             branch_id=scope.get("branch_id"),
+            joining_month=joining_month,
+            joining_year=joining_year,
         )
         
         # Build filename based on filters
@@ -1059,6 +1120,9 @@ def download_users_pdf(
             filename_parts.append(f"desig_{designation}")
         if active_status is not None:
             filename_parts.append(f"status_{'active' if active_status else 'inactive'}")
+        joinee_part = _joining_filename_part(joining_month, joining_year)
+        if joinee_part:
+            filename_parts.append(joinee_part)
         
         filename = "_".join(filename_parts) + ".pdf"
         
@@ -1085,6 +1149,8 @@ def download_users_csv(
     ),
     role: Optional[str] = Query(None, description="Filter by role"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
+    joining_month: Optional[int] = Query(None, ge=1, le=12, description="Filter joinees by specific month (1-12)"),
+    joining_year: Optional[int] = Query(None, ge=2000, le=2099, description="Filter joinees by 4-digit year (defaults to current year when joining_month is provided)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
@@ -1162,6 +1228,8 @@ def download_users_csv(
         exclude_roles=exclude_roles,
         company_id=scope["company_id"],
         branch_id=scope.get("branch_id"),
+        joining_month=joining_month,
+        joining_year=joining_year,
     )
     
     # Build filename based on filters
@@ -1174,6 +1242,9 @@ def download_users_csv(
         filename_parts.append(f"role_{role}")
     if active_status is not None:
         filename_parts.append(f"status_{'active' if active_status else 'inactive'}")
+    joinee_part = _joining_filename_part(joining_month, joining_year)
+    if joinee_part:
+        filename_parts.append(joinee_part)
     
     filename = "_".join(filename_parts) + ".csv"
 
@@ -1274,8 +1345,9 @@ def get_single_employee(
 # ✅ Real-time validation endpoints for form fields
 @router.get("/validate/phone/{phone}")
 def validate_phone_availability(
-    phone: str, 
+    phone: str,
     exclude_user_id: int = None,
+    primary_phone: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -1296,47 +1368,23 @@ def validate_phone_availability(
             "available": False,
             "message": "Phone number must start with 6, 7, 8, or 9"
         }
-    
-    existing_user = get_user_by_phone(db, digits)
-    if existing_user and (exclude_user_id is None or existing_user.user_id != exclude_user_id):
-        return {
-            "available": False, 
-            "message": "Phone number already exists. Please enter a unique phone number."
-        }
-
-    existing_super_admin_contact = (
-        db.query(SuperAdmin)
-        .filter(SuperAdmin.contact_no == digits)
-        .first()
-    )
-    if existing_super_admin_contact:
+    if not re.fullmatch(r'[6-9]\d{9}', digits):
         return {
             "available": False,
-            "message": "Phone number is already used by a super admin.",
+            "message": "Phone number must be exactly 10 digits and start with 6, 7, 8, or 9"
         }
 
-    existing_company_contact = (
-        db.query(Company)
-        .filter(Company.contact_number == digits)
-        .first()
-    )
-    if existing_company_contact:
+    primary_digits = _normalize_optional_phone_form(primary_phone)
+    if primary_digits and primary_digits == digits:
         return {
             "available": False,
-            "message": "Phone number is already used by a company.",
+            "message": "Alternate phone number cannot be the same as primary phone number.",
         }
 
-    existing_branch_contact = (
-        db.query(CompanyBranch)
-        .filter(CompanyBranch.contact_number == digits)
-        .first()
-    )
-    if existing_branch_contact:
-        return {
-            "available": False,
-            "message": "Phone number is already used by a company branch.",
-        }
-    
+    conflict = _find_phone_conflict(db, digits, exclude_user_id=exclude_user_id)
+    if conflict:
+        return {"available": False, "message": conflict}
+
     return {"available": True, "message": ""}
 
 

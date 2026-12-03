@@ -128,7 +128,7 @@ def get_user_by_phone(db: Session, phone: str):
     normalized_phone = phone.strip()
     return (
         db.query(User)
-        .filter(User.phone == normalized_phone)
+        .filter(or_(User.phone == normalized_phone, User.alternate_phone == normalized_phone))
         .first()
     )
 
@@ -191,6 +191,7 @@ def create_user(db: Session, user: UserCreate, created_by: int = None):
         resignation_date=user.resignation_date,
         joining_date=user.joining_date,
         phone=user.phone,
+        alternate_phone=user.alternate_phone,
         address=user.address,
         pan_card=user.pan_card,
         aadhar_card=user.aadhar_card,
@@ -378,6 +379,40 @@ def get_users_by_role_created_by_admin(db: Session):
     
     return result
 
+def resolve_joining_period_bounds(
+    joining_month: Optional[int] = None,
+    joining_year: Optional[int] = None,
+) -> Optional[tuple[datetime, datetime]]:
+    """Return [start, end) datetime bounds for a joinee month/year filter."""
+    if joining_month is None and joining_year is None:
+        return None
+
+    target_year = joining_year if joining_year is not None else now_ist().year
+    if joining_month is not None:
+        start = datetime(target_year, joining_month, 1)
+        end = datetime(target_year + 1, 1, 1) if joining_month == 12 else datetime(target_year, joining_month + 1, 1)
+        return start, end
+
+    return datetime(target_year, 1, 1), datetime(target_year + 1, 1, 1)
+
+
+def _apply_joining_date_filter(
+    query,
+    joining_month: Optional[int] = None,
+    joining_year: Optional[int] = None,
+):
+    """Filter SQLAlchemy User query by joining_date within the resolved month/year."""
+    bounds = resolve_joining_period_bounds(joining_month, joining_year)
+    if bounds is None:
+        return query
+    start_dt, end_dt = bounds
+    return query.filter(
+        User.joining_date.isnot(None),
+        User.joining_date >= start_dt,
+        User.joining_date < end_dt,
+    )
+
+
 def export_users_pdf(
     db: Session,
     departments: Optional[List[str]] = None,
@@ -388,7 +423,9 @@ def export_users_pdf(
     company_id: Optional[int] = None,
     branch_id: Optional[int] = None,
     exclude_user_ids: Optional[list[int]] = None,
-    exclude_roles: Optional[list[RoleEnum]] = None
+    exclude_roles: Optional[list[RoleEnum]] = None,
+    joining_month: Optional[int] = None,
+    joining_year: Optional[int] = None,
 ):
     """Generate a professional PDF matching Task Management report format with optional filters"""
     buffer = io.BytesIO()
@@ -579,6 +616,8 @@ def export_users_pdf(
 
     if status is not None:
         query = query.filter(User.is_active == status)
+
+    query = _apply_joining_date_filter(query, joining_month, joining_year)
     
     # Apply exclusion filters
     if exclude_user_ids:
@@ -613,7 +652,7 @@ def export_users_pdf(
     # Table headers
     headers = [
         'Employee ID', 'Name', 'Role', 'Department', 'Designation', 
-        'Email', 'Phone', 'Shift'
+        'Email', 'Phone', 'Alt Phone', 'Shift'
     ]
     
     # Build table data
@@ -627,6 +666,7 @@ def export_users_pdf(
             user.designation or "",
             user.email or "",
             user.phone or "",
+            user.alternate_phone or "",
             user.shift_type or ""
         ])
     
@@ -635,13 +675,14 @@ def export_users_pdf(
     num_cols = len(headers)
     total_width = A4[0] - 60  # Total width minus margins
     col_widths = [
-        total_width * 0.12,  # Employee ID
-        total_width * 0.14,  # Name
-        total_width * 0.11,  # Role
-        total_width * 0.15,  # Department
-        total_width * 0.15,  # Designation
-        total_width * 0.16,  # Email
+        total_width * 0.11,  # Employee ID
+        total_width * 0.13,  # Name
+        total_width * 0.10,  # Role
+        total_width * 0.13,  # Department
+        total_width * 0.13,  # Designation
+        total_width * 0.15,  # Email
         total_width * 0.09,  # Phone
+        total_width * 0.09,  # Alt Phone
         total_width * 0.07,  # Shift
     ]
     
@@ -713,7 +754,9 @@ def export_users_csv(
     company_id: Optional[int] = None,
     branch_id: Optional[int] = None,
     exclude_user_ids: Optional[list[int]] = None,
-    exclude_roles: Optional[list[RoleEnum]] = None
+    exclude_roles: Optional[list[RoleEnum]] = None,
+    joining_month: Optional[int] = None,
+    joining_year: Optional[int] = None,
 ):
     output = io.StringIO()
     writer = csv.writer(output)
@@ -754,6 +797,8 @@ def export_users_csv(
     
     if status is not None:
         query = query.filter(User.is_active == status)
+
+    query = _apply_joining_date_filter(query, joining_month, joining_year)
     
     # Apply exclusion filters
     if exclude_user_ids:
@@ -765,7 +810,7 @@ def export_users_csv(
     users = query.all()
 
     # CSV Header
-    writer.writerow(["Employee ID", "Name", "Email", "Role", "Department", "Designation", "Phone", "Address", "PAN Card", "Aadhaar Card", "Shift Type", "Joining Date", "Status"])
+    writer.writerow(["Employee ID", "Name", "Email", "Role", "Department", "Designation", "Phone", "Alternate Phone", "Address", "PAN Card", "Aadhaar Card", "Shift Type", "Joining Date", "Status"])
 
     # CSV Data
     for user in users:
@@ -777,6 +822,7 @@ def export_users_csv(
             user.department or "",
             user.designation or "",
             user.phone or "",
+            user.alternate_phone or "",
             user.address or "",
             user.pan_card or "",
             user.aadhar_card or "",

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator, constr, ValidationInfo
-from typing import Optional, List, Literal
+from typing import Optional, List, Literal, Union
 from datetime import datetime, date, timedelta, timezone
 import re
 from pydantic import HttpUrl, StrictInt
@@ -133,17 +133,32 @@ class VacancyUpdate(BaseModel):
 
         return v
 
-class VacancyOut(VacancyBase):
-    vacancy_id: int = Field(..., gt=0)
-    company_id: int = Field(..., gt=0)
-    created_by: Optional[int] = Field(None, gt=0)
-    created_at: datetime
+class VacancyOut(BaseModel):
+    """Read-only response schema for vacancies (skips strict input-only validators on DB rows)."""
+
+    vacancy_id: int
+    company_id: int
+    title: str
+    department: str
+    description: Optional[str] = None
+    requirements: Optional[str] = None
+    responsibilities: Optional[str] = None
+    nice_to_have_skills: Optional[str] = None
+    location: Optional[str] = None
+    employment_type: Optional[str] = None
+    experience_required: Optional[str] = None
+    salary_range: Optional[str] = None
+    status: Optional[str] = "open"
+    closing_date: Optional[datetime] = None
+    social_media_links: Optional[str] = None
+    created_by: Optional[int] = None
+    created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
-    posted_on_linkedin: bool
-    posted_on_naukri: bool
-    posted_on_indeed: bool
-    posted_on_other: bool
-    candidates_count: Optional[int] = Field(0, ge=0)
+    posted_on_linkedin: bool = False
+    posted_on_naukri: bool = False
+    posted_on_indeed: bool = False
+    posted_on_other: bool = False
+    candidates_count: Optional[int] = 0
 
     model_config = {"from_attributes": True}
 
@@ -305,12 +320,25 @@ class CandidateUpdate(BaseModel):
 
         return v
 
-class CandidateOutNoInterview(CandidateBase):
-    candidate_id: int = Field(..., gt=0)
-    company_id: int = Field(..., gt=0)
+class CandidateOutNoInterview(BaseModel):
+    """Read-only response schema for candidates (skips strict input-only validators on DB rows)."""
+
+    candidate_id: int
+    company_id: int
+    vacancy_id: int
+    name: str
+    email: str
+    phone: Optional[str] = None
+    cover_letter: Optional[str] = None
+    experience_years: Optional[int] = None
+    current_company: Optional[str] = None
+    current_position: Optional[str] = None
+    expected_salary: Optional[Union[str, int]] = None
+    notice_period: Optional[str] = None
+    source: Optional[str] = None
     resume_url: Optional[str] = None
-    status: Literal['applied', 'screening', 'interview', 'offered', 'rejected', 'hired', 'withdrawn']
-    applied_at: datetime
+    status: str
+    applied_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     vacancy_title: Optional[str] = None
     vacancy_department: Optional[str] = None

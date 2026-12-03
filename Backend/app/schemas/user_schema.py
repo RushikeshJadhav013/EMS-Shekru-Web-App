@@ -46,12 +46,27 @@ def user_validation_error_message(errors: list[dict]) -> str:
             unique.append(msg)
     return "; ".join(unique)
 
+
+def _normalize_phone_digits(v: Optional[str], *, allow_strip_non_digits: bool = True) -> Optional[str]:
+    """Normalize and validate an optional 10-digit Indian phone number."""
+    if v is None:
+        return None
+    raw = str(v).strip()
+    if not raw:
+        return None
+    digits = re.sub(r'[^0-9]', '', raw) if allow_strip_non_digits else raw
+    if not re.fullmatch(r'[6-9]\d{9}', digits):
+        raise ValueError('Phone number must be exactly 10 digits and start with 6, 7, 8, or 9')
+    return digits
+
+
 class UserBase(BaseModel):
     name: constr(min_length=2, max_length=255, strip_whitespace=True) = Field(..., description="Full name (2-255 characters)")
     email: EmailStr = Field(..., description="Valid email address")
     department: Optional[constr(min_length=2, max_length=255, strip_whitespace=True)] = Field(None, description="Department name")
     designation: Optional[constr(min_length=2, max_length=255, strip_whitespace=True)] = Field(None, description="Job designation")
     phone: Optional[constr(min_length=10, max_length=20, strip_whitespace=True)] = Field(None, description="Phone number with country code")
+    alternate_phone: Optional[str] = Field(None, description="Alternate phone number (10 digits)")
     address: Optional[constr(max_length=500, strip_whitespace=True)] = Field(None, description="Full address")
     role: Optional[RoleEnum] = Field(RoleEnum.EMPLOYEE, description="User role")
     # Make gender mandatory in all user-related contexts
@@ -100,14 +115,13 @@ class UserBase(BaseModel):
     @classmethod
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
         """Validate phone number format"""
-        if v is None:
-            return v
-        # Remove all non-digit characters for validation
-        digits = re.sub(r'[^0-9]', '', v)
-        # Require exactly 10 digits and starting with 6-9
-        if not re.fullmatch(r'[6-9]\d{9}', digits):
-            raise ValueError('Phone number must be exactly 10 digits and start with 6, 7, 8, or 9')
-        return digits
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
+
+    @field_validator('alternate_phone', mode='before')
+    @classmethod
+    def validate_alternate_phone(cls, v: Optional[str]) -> Optional[str]:
+        """Validate alternate phone number format"""
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
 
     @field_validator('address')
     @classmethod
@@ -217,6 +231,8 @@ class UserBase(BaseModel):
     @model_validator(mode='after')
     def validate_joining_resignation_order(self) -> 'UserBase':
         validate_employment_dates(self.joining_date, self.resignation_date)
+        if self.phone and self.alternate_phone and self.phone == self.alternate_phone:
+            raise ValueError("Alternate phone number cannot be the same as primary phone number")
         return self
     
     @field_validator('shift_type', mode='before')
@@ -346,6 +362,7 @@ class AdminCreate(BaseModel):
     department: Optional[str] = None
     designation: Optional[str] = None
     phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
     address: Optional[str] = None
     # Make gender mandatory for admin users as well
     gender: str
@@ -436,13 +453,19 @@ class AdminCreate(BaseModel):
     
     @validator("phone")
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
-        """Require 10 digits starting with 5/6/7/8/9; allow missing."""
-        if v is None:
-            return None
-        digits_only = v.strip()
-        if not re.fullmatch(r"[6-9]\d{9}", digits_only):
-            raise ValueError("Phone number must be 10 digits starting with 6, 7, 8, or 9")
-        return digits_only
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=False)
+
+    @validator("alternate_phone")
+    def validate_alternate_phone(cls, v: Optional[str]) -> Optional[str]:
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
+
+    @model_validator(mode='after')
+    def validate_distinct_phones(self):
+        if self.phone and self.alternate_phone and self.phone == self.alternate_phone:
+            raise ValueError("Alternate phone number cannot be the same as primary phone number")
+        return self
     
     @validator("pan_card")
     def validate_pan_card(cls, v: Optional[str]) -> Optional[str]:
@@ -514,13 +537,19 @@ class AdminUpdate(BaseModel):
     
     @validator("phone")
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
-        """Require 10 digits starting with 5/6/7/8/9; allow missing."""
-        if v is None:
-            return None
-        digits_only = v.strip()
-        if not re.fullmatch(r"[6-9]\d{9}", digits_only):
-            raise ValueError("Phone number must be 10 digits starting with 6, 7, 8, or 9")
-        return digits_only
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=False)
+
+    @validator("alternate_phone")
+    def validate_alternate_phone(cls, v: Optional[str]) -> Optional[str]:
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
+
+    @model_validator(mode='after')
+    def validate_distinct_phones(self):
+        if self.phone and self.alternate_phone and self.phone == self.alternate_phone:
+            raise ValueError("Alternate phone number cannot be the same as primary phone number")
+        return self
     
     @validator("pan_card")
     def validate_pan_card(cls, v: Optional[str]) -> Optional[str]:
@@ -564,6 +593,7 @@ class AdminUpdate(BaseModel):
     department: Optional[str] = None
     designation: Optional[str] = None
     phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
     address: Optional[str] = None
     # For updates, gender is optional.
     gender: Optional[str] = None

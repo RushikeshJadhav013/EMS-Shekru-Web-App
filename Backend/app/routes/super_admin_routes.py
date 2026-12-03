@@ -342,32 +342,33 @@ def create_admin_user_route(
             detail=f"A user already exists with employee ID '{employee_id}'",
         )
 
-    # Check for duplicate phone number
-    if admin.phone and admin.phone.strip():
-        existing_phone = get_user_by_phone(db, admin.phone.strip())
-        if existing_phone:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number already exists. Please enter a unique phone number.",
-            )
-        existing_super_admin_contact = _get_super_admin_by_contact(db, admin.phone.strip())
-        if existing_super_admin_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a super admin.",
-            )
-        existing_company_contact = _get_company_by_contact(db, admin.phone.strip())
-        if existing_company_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company.",
-            )
-        existing_branch_contact = _get_branch_by_contact(db, admin.phone.strip())
-        if existing_branch_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company branch.",
-            )
+    # Check for duplicate phone and alternate_phone
+    for phone_val, label in (
+        (admin.phone, "Phone number"),
+        (admin.alternate_phone, "Alternate phone number"),
+    ):
+        if phone_val and phone_val.strip():
+            digits = phone_val.strip()
+            if get_user_by_phone(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} already exists. Please enter a unique phone number.",
+                )
+            if _get_super_admin_by_contact(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} is already used by a super admin.",
+                )
+            if _get_company_by_contact(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} is already used by a company.",
+                )
+            if _get_branch_by_contact(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} is already used by a company branch.",
+                )
 
     # Check for duplicate PAN card
     if pan_card:
@@ -451,32 +452,44 @@ def update_admin_user_route(
             )
         admin_update.employee_id = normalized_emp
 
-    # Check for duplicate phone number (excluding current admin)
-    if admin_update.phone and admin_update.phone.strip():
-        existing_phone = get_user_by_phone(db, admin_update.phone.strip())
-        if existing_phone and existing_phone.user_id != admin_id:
+    # Check for duplicate phone and alternate_phone (excluding current admin)
+    existing_admin_record = get_admin_user(db, admin_id)
+    if existing_admin_record:
+        effective_phone = admin_update.phone if admin_update.phone is not None else existing_admin_record.phone
+        effective_alt = admin_update.alternate_phone if admin_update.alternate_phone is not None else existing_admin_record.alternate_phone
+        if effective_phone and effective_alt and effective_phone.strip() == effective_alt.strip():
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number already exists. Please enter a unique phone number.",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Alternate phone number cannot be the same as primary phone number",
             )
-        existing_super_admin_contact = _get_super_admin_by_contact(db, admin_update.phone.strip())
-        if existing_super_admin_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a super admin.",
-            )
-        existing_company_contact = _get_company_by_contact(db, admin_update.phone.strip())
-        if existing_company_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company.",
-            )
-        existing_branch_contact = _get_branch_by_contact(db, admin_update.phone.strip())
-        if existing_branch_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company branch.",
-            )
+
+    for phone_val, label in (
+        (admin_update.phone, "Phone number"),
+        (admin_update.alternate_phone, "Alternate phone number"),
+    ):
+        if phone_val and phone_val.strip():
+            digits = phone_val.strip()
+            existing_phone = get_user_by_phone(db, digits)
+            if existing_phone and existing_phone.user_id != admin_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} already exists. Please enter a unique phone number.",
+                )
+            if _get_super_admin_by_contact(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} is already used by a super admin.",
+                )
+            if _get_company_by_contact(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} is already used by a company.",
+                )
+            if _get_branch_by_contact(db, digits):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{label} is already used by a company branch.",
+                )
 
     # Check for duplicate PAN card (excluding current admin)
     if admin_update.pan_card and admin_update.pan_card.strip():

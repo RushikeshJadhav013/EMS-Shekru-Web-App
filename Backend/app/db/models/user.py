@@ -39,6 +39,7 @@ class User(Base):
     # Make gender mandatory with a sane default ("other") to avoid NULLs
     gender = Column(String(50), nullable=False, default="other")
     phone = Column(String(20), nullable=True)
+    alternate_phone = Column(String(20), nullable=True)
     address = Column(Text, nullable=True)
     manager_id = Column(Integer, nullable=True)  # ✅ Added: Reporting manager user ID
 

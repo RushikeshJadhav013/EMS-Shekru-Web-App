@@ -188,6 +188,7 @@ try:
             )
 
         for col_name, col_ddl in (
+            ("alternate_phone", "ALTER TABLE users ADD COLUMN alternate_phone VARCHAR(20) NULL"),
             ("pin_hash", "ALTER TABLE users ADD COLUMN pin_hash VARCHAR(255) NULL"),
             ("is_pin_set", "ALTER TABLE users ADD COLUMN is_pin_set TINYINT(1) NOT NULL DEFAULT 0"),
             ("pin_set_at", "ALTER TABLE users ADD COLUMN pin_set_at DATETIME NULL"),

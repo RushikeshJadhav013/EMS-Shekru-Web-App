@@ -152,12 +152,18 @@ class MeetingParticipantOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class MeetingOut(MeetingBase):
+class MeetingOut(BaseModel):
+    """Read-only response schema for meetings (skips strict input-only validators on DB rows)."""
+
     id: int
+    title: str
+    description: Optional[str] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    meeting_url: str
     created_by_id: int
     created_by_name: Optional[str] = None
-    created_at: datetime
-    description: Optional[str] = None
+    created_at: Optional[datetime] = None
     participants: List[MeetingParticipantOut] = []
 
     model_config = {"from_attributes": True}
