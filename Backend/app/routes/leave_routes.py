@@ -546,7 +546,9 @@ def update_leave_request(
 @router.get("/admin/history", response_model=AdminLeaveHistoryResponse)
 def admin_leave_history(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
     scope: dict = Depends(get_tenant_scope),
 ):
    
