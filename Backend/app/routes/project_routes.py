@@ -76,10 +76,6 @@ def _project_in_scope_clause(scope: dict):
     return clauses
 
 
-def _project_notification_company_clause(scope: dict):
-    return [Project.company_id == int(scope["company_id"])]
-
-
 def _validate_project_dates(start_date: Optional[date], end_date: Optional[date]) -> None:
     """
     Validate project dates.
@@ -296,7 +292,7 @@ def _list_project_notifications(db: Session, user_id: int, *, scope: dict) -> li
         .join(Project, Project.project_id == ProjectNotification.project_id)
         .filter(
             ProjectNotification.user_id == user_id,
-            *_project_notification_company_clause(scope),
+            *_project_in_scope_clause(scope),
         )
         .order_by(ProjectNotification.created_at.desc())
         .all()
@@ -316,7 +312,7 @@ def _mark_project_notification_as_read(
         .filter(
             ProjectNotification.notification_id == notification_id,
             ProjectNotification.user_id == user_id,
-            *_project_notification_company_clause(scope),
+            *_project_in_scope_clause(scope),
         )
         .first()
     )
