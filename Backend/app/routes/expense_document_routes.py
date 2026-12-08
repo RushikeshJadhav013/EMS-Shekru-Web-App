@@ -210,7 +210,7 @@ def upload_expense_document(
 def list_expense_documents(
     expense_id: int = APIPath(..., ge=1),
     current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN)
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
     ),
     scope: dict = Depends(get_tenant_scope),
     db: Session = Depends(get_db),
