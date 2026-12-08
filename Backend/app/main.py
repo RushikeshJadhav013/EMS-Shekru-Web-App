@@ -74,6 +74,7 @@ from app.routes import (
     project_meeting_routes,
 )
 from app.db.models.super_admin import SuperAdmin
+from app.core.config import settings
 import os
 
 
@@ -296,6 +297,15 @@ origins = [
     "https://api-testing.staffly.space",    # Optional: backend domain (Swagger/tests)
     "https://stafflysuperadmin.netlify.app"     # Super Admin frontend
 ]
+if not settings.is_production:
+    origins.extend([
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ])
 
 # Configure CORS middleware with detailed settings
 app.add_middleware(
@@ -355,6 +365,20 @@ tenant_router.include_router(project_meeting_routes.router)
 
 app.include_router(tenant_router)
 
+def _apply_cors_headers(request: Request, response: JSONResponse) -> JSONResponse:
+    """Attach valid CORS headers matching CORSMiddleware rules on error responses."""
+    request_origin = request.headers.get("origin")
+    if request_origin and request_origin in origins:
+        response.headers["Access-Control-Allow-Origin"] = request_origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
+    else:
+        response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
+    response.headers["Access-Control-Allow-Headers"] = "*"
+    return response
+
+
 # Global exception handlers to ensure CORS headers are always included
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
@@ -362,12 +386,8 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         status_code=exc.status_code,
         content=jsonable_encoder({"detail": exc.detail}),
     )
-    # Add CORS headers to error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
+    return _apply_cors_headers(request, response)
+
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -382,52 +402,16 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
     content = jsonable_encoder({"detail": safe_errors, "body": exc.body})
     response = JSONResponse(status_code=422, content=content)
-    # Add CORS headers to validation error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
+    return _apply_cors_headers(request, response)
+
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
     response = JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error", "error": str(exc)}
+        content={"detail": "Internal server error", "error": str(exc)},
     )
-    # Add CORS headers to general error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
-
-# Global exception handlers to ensure CORS headers are always included
-@app.exception_handler(StarletteHTTPException)
-async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    response = JSONResponse(
-        status_code=exc.status_code,
-        content=jsonable_encoder({"detail": exc.detail}),
-    )
-    # Add CORS headers to error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
-
-@app.exception_handler(Exception)
-async def general_exception_handler(request: Request, exc: Exception):
-    response = JSONResponse(
-        status_code=500,
-        content={"detail": "Internal server error", "error": str(exc)}
-    )
-    # Add CORS headers to general error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
+    return _apply_cors_headers(request, response)
 
 @app.get("/")
 async def home():

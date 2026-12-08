@@ -22,6 +22,7 @@ from app.utils.department_utils import normalize_department_string, department_t
 router = APIRouter(prefix="/departments", tags=["Departments"])
 
 
+@router.get("", response_model=List[DepartmentOut], include_in_schema=False)
 @router.get("/", response_model=List[DepartmentOut])
 def get_departments(
     db: Session = Depends(get_db),
@@ -31,6 +32,7 @@ def get_departments(
     return list_departments(db, company_id=scope["company_id"], branch_id=scope.get("branch_id"))
 
 
+@router.post("", response_model=DepartmentOut, status_code=status.HTTP_201_CREATED, include_in_schema=False)
 @router.post("/", response_model=DepartmentOut, status_code=status.HTTP_201_CREATED)
 def create_department_endpoint(
     dept_in: DepartmentCreate,

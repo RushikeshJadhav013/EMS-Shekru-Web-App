@@ -101,49 +101,60 @@ def _first_department_label(raw: Optional[str]) -> Optional[str]:
     return parts[0] if parts else None
 
 
+def _normalize_optional_department_filter(department_query: Optional[str]) -> Optional[str]:
+    """Treat empty or 'all' / 'all departments' values as None (all departments)."""
+    if department_query is None:
+        return None
+    cleaned = department_query.strip()
+    if not cleaned or cleaned.lower() in {"all", "all departments"}:
+        return None
+    return cleaned
+
+
 def _resolve_schedule_department(
     current_user: User,
     department_query: Optional[str],
     db: Session,
     scope: dict,
-) -> str:
-    """Resolve a single department token for schedule views."""
+) -> tuple[Optional[str], Optional[List[str]]]:
+    """
+    Resolve schedule department scope as (single_department, allowed_departments).
+    - (dept, None): filter by one specific department.
+    - (None, None): Admin viewing all tenant departments.
+    - (None, tokens): Manager viewing all of their assigned departments.
+    """
+    requested = _normalize_optional_department_filter(department_query)
+
     if current_user.role == RoleEnum.ADMIN:
-        if not department_query:
-            raise HTTPException(status_code=400, detail="Department must be specified for Admin")
-        dept = department_query.strip()
-        token = dept.lower()
-        if token not in _tenant_department_tokens(db, scope) and dept not in set(_tenant_departments(db, scope)):
+        if requested is None:
+            return None, None
+        token = requested.lower()
+        if token not in _tenant_department_tokens(db, scope) and requested not in set(_tenant_departments(db, scope)):
             raise HTTPException(status_code=403, detail="Department not in tenant scope")
-        return dept
+        return requested, None
 
     if not current_user.department:
         raise HTTPException(status_code=403, detail="User must belong to a department")
 
     user_tokens = department_tokens_lower(current_user.department)
+    if not user_tokens:
+        raise HTTPException(status_code=403, detail="User must belong to a department")
 
-    if department_query:
-        req = department_query.strip()
-        if req.lower() not in user_tokens:
+    if requested is not None:
+        if requested.lower() not in user_tokens:
             raise HTTPException(status_code=403, detail="Department not in your assigned departments")
-        return req
+        return requested, None
 
     if len(user_tokens) == 1:
         label = _first_department_label(current_user.department)
         if not label:
             raise HTTPException(status_code=403, detail="User must belong to a department")
-        return label
+        return label, None
 
-    if current_user.role == RoleEnum.MANAGER:
-        raise HTTPException(
-            status_code=400,
-            detail="department query parameter is required when you manage multiple departments",
-        )
-
-    return _first_department_label(current_user.department) or current_user.department
+    return None, user_tokens
 
 
-# Shift CRUD Operations (Manager only)
+# Shift CRUD Operations (Manager/Admin)
 @router.post("/", response_model=ShiftOut)
 def create_new_shift(
     shift: ShiftCreate,
@@ -222,12 +233,13 @@ def list_shifts(
 ):
     """Get shifts for a department or all shifts (Admin)"""
     company_id = _scoped_company_id(scope)
+    requested_dept = _normalize_optional_department_filter(department)
     if current_user.role == RoleEnum.ADMIN:
         tenant_tokens = _tenant_department_tokens(db, scope)
-        if department and department.strip().lower() not in tenant_tokens:
+        if requested_dept and requested_dept.lower() not in tenant_tokens:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Department not in tenant scope")
         shifts = get_shifts_by_department(
-            db, department, company_id=company_id, allowed_departments=_tenant_departments(db, scope)
+            db, requested_dept, company_id=company_id, allowed_departments=_tenant_departments(db, scope)
         )
     elif current_user.role == RoleEnum.MANAGER:
         if not current_user.department:
@@ -236,20 +248,20 @@ def list_shifts(
                 detail="Manager must belong to a department",
             )
         manager_tokens = department_tokens_lower(current_user.department)
-        if department:
-            if department.strip().lower() not in manager_tokens:
+        if requested_dept:
+            if requested_dept.lower() not in manager_tokens:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Department not in your assigned departments")
-            shifts = get_shifts_by_department(db, department.strip(), company_id=company_id)
+            shifts = get_shifts_by_department(db, requested_dept, company_id=company_id)
         else:
             shifts = get_shifts_for_department_tokens(db, manager_tokens, company_id=company_id)
     else:
         if not current_user.department:
             return []
         user_tokens = department_tokens_lower(current_user.department)
-        if department:
-            if department.strip().lower() not in user_tokens:
+        if requested_dept:
+            if requested_dept.lower() not in user_tokens:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Department not in your assigned departments")
-            shifts = get_shifts_by_department(db, department.strip(), company_id=company_id)
+            shifts = get_shifts_by_department(db, requested_dept, company_id=company_id)
         elif len(user_tokens) == 1:
             shifts = get_shifts_by_department(
                 db, _first_department_label(current_user.department), company_id=company_id
@@ -576,66 +588,71 @@ def bulk_assign_users_to_shift(
     return assignments
 
 
+def _build_department_schedule_response(schedule_day: dict) -> DepartmentShiftSchedule:
+    """Serialize one day's shift schedule dict into DepartmentShiftSchedule."""
+    from app.schemas.shift_schema import ShiftScheduleView
+
+    shift_views = [
+        ShiftScheduleView(
+            shift=ShiftOut.model_validate(shift_data["shift"]),
+            assignments=[ShiftAssignmentOut.model_validate(a) for a in shift_data["assignments"]],
+            total_assigned=shift_data["total_assigned"],
+        )
+        for shift_data in schedule_day["shifts"]
+    ]
+    return DepartmentShiftSchedule(
+        department=schedule_day["department"],
+        date=schedule_day["date"],
+        shifts=shift_views,
+        users_on_leave=[UserBasicInfo.model_validate(u) for u in schedule_day["users_on_leave"]],
+        unassigned_users=[UserBasicInfo.model_validate(u) for u in schedule_day["unassigned_users"]],
+    )
+
+
 @router.get("/schedule/department", response_model=DepartmentShiftSchedule)
 def get_department_schedule(
     schedule_date: date = Query(..., description="Date for the schedule"),
-    department: Optional[str] = Query(None, description="Department token (required for Admin and multi-dept managers)"),
+    department: Optional[str] = Query(None, description="Optional department filter (omit or pass 'all' for all departments)"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.MANAGER)),
     scope: dict = Depends(get_tenant_scope),
 ):
-    """Get shift schedule for a department on a specific date"""
-    dept = _resolve_schedule_department(current_user, department, db, scope)
-    
+    """Get shift schedule for a department or all departments (Admin/Manager only)."""
+    dept, allowed_departments = _resolve_schedule_department(current_user, department, db, scope)
+
     schedule = get_department_shift_schedule(
         db,
         dept,
         schedule_date,
         company_id=scope.get("company_id"),
         branch_id=scope.get("branch_id"),
+        allowed_departments=allowed_departments,
     )
-    
-    # Convert to response model
-    from app.schemas.shift_schema import ShiftScheduleView
-    
-    shift_views = []
-    for shift_data in schedule["shifts"]:
-        shift_views.append(ShiftScheduleView(
-            shift=ShiftOut.model_validate(shift_data["shift"]),
-            assignments=[ShiftAssignmentOut.model_validate(a) for a in shift_data["assignments"]],
-            total_assigned=shift_data["total_assigned"],
-        ))
-    
-    return DepartmentShiftSchedule(
-        department=schedule["department"],
-        date=schedule["date"],
-        shifts=shift_views,
-        users_on_leave=[UserBasicInfo.model_validate(u) for u in schedule["users_on_leave"]],
-        unassigned_users=[UserBasicInfo.model_validate(u) for u in schedule["unassigned_users"]],
-    )
+
+    return _build_department_schedule_response(schedule)
 
 
 @router.get("/schedule/department/week", response_model=DepartmentShiftScheduleRange)
 def get_department_schedule_week(
     start_date: date = Query(..., description="Start date for the weekly schedule"),
     end_date: Optional[date] = Query(None, description="End date for the weekly schedule (defaults to 6 days after start)"),
-    department: Optional[str] = Query(None, description="Department token (required for Admin and multi-dept managers)"),
+    department: Optional[str] = Query(None, description="Optional department filter (omit or pass 'all' for all departments)"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.MANAGER)),
     scope: dict = Depends(get_tenant_scope),
 ):
-    """Get weekly shift schedule for a department"""
+    """Get weekly shift schedule for a department or all departments (Admin/Manager only)."""
     if not end_date:
         end_date = start_date + timedelta(days=6)
-    
+
     if end_date < start_date:
         raise HTTPException(status_code=400, detail="end_date must be on or after start_date")
-    
+
     if (end_date - start_date).days > 31:
         raise HTTPException(status_code=400, detail="Date range too large (max 31 days)")
-    
-    dept = _resolve_schedule_department(current_user, department, db, scope)
-    
+
+    dept, allowed_departments = _resolve_schedule_department(current_user, department, db, scope)
+
     try:
         schedule = get_department_shift_schedule_range(
             db,
@@ -644,30 +661,13 @@ def get_department_schedule_week(
             end_date,
             company_id=scope.get("company_id"),
             branch_id=scope.get("branch_id"),
+            allowed_departments=allowed_departments,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    
-    from app.schemas.shift_schema import ShiftScheduleView
-    
-    days = []
-    for day in schedule["days"]:
-        shift_views = []
-        for shift_data in day["shifts"]:
-            shift_views.append(ShiftScheduleView(
-                shift=ShiftOut.model_validate(shift_data["shift"]),
-                assignments=[ShiftAssignmentOut.model_validate(a) for a in shift_data["assignments"]],
-                total_assigned=shift_data["total_assigned"],
-            ))
-        
-        days.append(DepartmentShiftSchedule(
-            department=day["department"],
-            date=day["date"],
-            shifts=shift_views,
-            users_on_leave=[UserBasicInfo.model_validate(u) for u in day["users_on_leave"]],
-            unassigned_users=[UserBasicInfo.model_validate(u) for u in day["unassigned_users"]],
-        ))
-    
+
+    days = [_build_department_schedule_response(day) for day in schedule["days"]]
+
     return DepartmentShiftScheduleRange(
         department=schedule["department"],
         start_date=schedule["start_date"],

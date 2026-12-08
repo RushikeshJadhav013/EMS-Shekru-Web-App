@@ -1,4 +1,4 @@
-from sqlalchemy import func, and_, or_, extract
+from sqlalchemy import func, and_, or_, extract, false
 from sqlalchemy.orm import Session
 from typing import List, Optional
 from app.utils.department_utils import department_tokens_lower
@@ -23,7 +23,7 @@ def get_shifts_by_departments(db: Session, departments: Optional[List[str]] = No
         query = query.filter(Shift.department.is_(None))
     return query.order_by(Shift.start_time).all()
 
-from sqlalchemy import func, and_, or_, extract
+from sqlalchemy import func, and_, or_, extract, false
 from datetime import datetime, date, timedelta, time as dt_time
 from typing import List, Optional
 from app.db.models.shift import Shift, ShiftAssignment, ShiftNotification
@@ -281,80 +281,112 @@ def get_user_shift_assignments(
     return query.order_by(ShiftAssignment.assignment_date.desc()).all()
 
 
+def _department_scope_filter(
+    department: Optional[str] = None,
+    allowed_departments: Optional[List[str]] = None,
+):
+    """Build SQLAlchemy filter for one department token or a list of allowed tokens."""
+    if department:
+        return _department_token_rlike_filter(department)
+    if allowed_departments is not None:
+        tokens = [d.strip() for d in allowed_departments if d and d.strip()]
+        if not tokens:
+            return false()
+        return or_(*[_department_token_rlike_filter(d) for d in tokens])
+    return None
+
+
 def get_department_shift_schedule(
     db: Session,
-    department: str,
-    schedule_date: date,
+    department: Optional[str] = None,
+    schedule_date: date = None,
     *,
     company_id: int | None = None,
     branch_id: int | None = None,
+    allowed_departments: Optional[List[str]] = None,
 ) -> dict:
-    """Get shift schedule for a department on a specific date"""
+    """Get shift schedule for a department (or all allowed departments when department is None)."""
     if company_id is None:
         raise ValueError("company_id is required for department shift schedule")
-    # Get all shifts for the department within the company
-    shifts = get_shifts_by_department(db, department, company_id=company_id)
-    
+
+    if department:
+        shifts = get_shifts_by_department(db, department, company_id=company_id)
+        schedule_label = department
+    elif allowed_departments is not None:
+        shifts = get_shifts_for_department_tokens(db, allowed_departments, company_id=company_id)
+        schedule_label = "All Departments"
+    else:
+        shifts = (
+            db.query(Shift)
+            .filter(Shift.is_active == True, Shift.company_id == company_id)
+            .order_by(Shift.start_time)
+            .all()
+        )
+        schedule_label = "All Departments"
+
+    dept_filter = _department_scope_filter(department, allowed_departments)
+
     # Get all assignments for this date
     assignments_q = (
         db.query(ShiftAssignment)
         .join(User, User.user_id == ShiftAssignment.user_id)
-        .filter(
-            ShiftAssignment.assignment_date == schedule_date,
-            _department_token_rlike_filter(department),
-        )
+        .filter(ShiftAssignment.assignment_date == schedule_date)
     )
+    if dept_filter is not None:
+        assignments_q = assignments_q.filter(dept_filter)
     if company_id is not None:
         assignments_q = assignments_q.filter(User.company_id == company_id)
     if branch_id is not None:
         assignments_q = assignments_q.filter(User.branch_id == branch_id)
     assignments = assignments_q.all()
 
-    # Get users whose department list includes this department token
+    # Get users whose department list matches the requested scope
     dept_users_q = db.query(User).filter(
-        _department_token_rlike_filter(department),
         User.is_active == True,
-        User.role.in_([RoleEnum.EMPLOYEE, RoleEnum.TEAM_LEAD])
+        User.role.in_([RoleEnum.EMPLOYEE, RoleEnum.TEAM_LEAD]),
     )
+    if dept_filter is not None:
+        dept_users_q = dept_users_q.filter(dept_filter)
     if company_id is not None:
         dept_users_q = dept_users_q.filter(User.company_id == company_id)
     if branch_id is not None:
         dept_users_q = dept_users_q.filter(User.branch_id == branch_id)
     department_users = dept_users_q.all()
-    
+
     # Get users on leave for this date
     users_on_leave_q = db.query(User).join(Leave).filter(
-        _department_token_rlike_filter(department),
         User.is_active == True,
         Leave.start_date <= schedule_date,
         Leave.end_date >= schedule_date,
-        Leave.status == "Approved"
+        Leave.status == "Approved",
     )
+    if dept_filter is not None:
+        users_on_leave_q = users_on_leave_q.filter(dept_filter)
     if company_id is not None:
         users_on_leave_q = users_on_leave_q.filter(User.company_id == company_id)
     if branch_id is not None:
         users_on_leave_q = users_on_leave_q.filter(User.branch_id == branch_id)
-    users_on_leave = users_on_leave_q.all()
-    
+    users_on_leave = users_on_leave_q.distinct().all()
+
     # Build shift schedule
     shift_schedule = []
     assigned_user_ids = set()
-    
+
     for shift in shifts:
         shift_assignments = [a for a in assignments if a.shift_id == shift.shift_id]
         assigned_user_ids.update([a.user_id for a in shift_assignments])
-        
+
         shift_schedule.append({
             "shift": shift,
             "assignments": shift_assignments,
             "total_assigned": len(shift_assignments),
         })
-    
+
     # Find unassigned users
     unassigned_users = [u for u in department_users if u.user_id not in assigned_user_ids]
-    
+
     return {
-        "department": department,
+        "department": schedule_label,
         "date": schedule_date,
         "shifts": shift_schedule,
         "users_on_leave": users_on_leave,
@@ -364,17 +396,18 @@ def get_department_shift_schedule(
 
 def get_department_shift_schedule_range(
     db: Session,
-    department: str,
-    start_date: date,
-    end_date: date,
+    department: Optional[str] = None,
+    start_date: date = None,
+    end_date: date = None,
     *,
     company_id: int | None = None,
     branch_id: int | None = None,
+    allowed_departments: Optional[List[str]] = None,
 ) -> dict:
-    """Get shift schedules for a department across a date range"""
+    """Get shift schedules for a department (or all allowed departments) across a date range."""
     if end_date < start_date:
         raise ValueError("end_date must be on or after start_date")
-    
+
     days = []
     current_date = start_date
     while current_date <= end_date:
@@ -384,12 +417,14 @@ def get_department_shift_schedule_range(
             current_date,
             company_id=company_id,
             branch_id=branch_id,
+            allowed_departments=allowed_departments,
         )
         days.append(day_schedule)
         current_date += timedelta(days=1)
-    
+
+    schedule_label = department if department else "All Departments"
     return {
-        "department": department,
+        "department": schedule_label,
         "start_date": start_date,
         "end_date": end_date,
         "days": days,
