@@ -20,7 +20,11 @@ from app.db.models.task_comment import TaskComment
 from app.db.models.department import Department
 from app.db.models.shift import Shift
 from app.db.models.office_timing import OfficeTiming
-from app.db.models.notification import LeaveNotification, TaskNotification
+from app.db.models.notification import (
+    LeaveNotification,
+    TaskNotification,
+    ExpenseNotification,
+)
 from app.db.models.hiring import Vacancy, Candidate
 from app.db.models.chat import ChatSession, ChatMember, ChatMessage
 from app.db.models.company import Company

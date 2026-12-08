@@ -2,6 +2,7 @@
 from datetime import date
 from decimal import Decimal
 from typing import Annotated
+from app.db.models.notification import ExpenseNotification
 
 from fastapi import (
     APIRouter,
@@ -27,6 +28,7 @@ from app.schemas.expense_schema import (
     ExpenseCreate,
     ExpenseOut,
     ExpenseUpdate,
+    ExpenseNotificationOut,
 )
 
 from app.crud.expense_crud import (
@@ -89,6 +91,131 @@ def get_company_id(scope: dict) -> int:
     return int(company_id)
 
 
+def create_expense_notifications(
+    db: Session,
+    expense_id: int,
+    company_id: int,
+    creator_role: RoleEnum,
+):
+    if creator_role == RoleEnum.HR:
+        recipient_roles = [RoleEnum.ADMIN]
+    else:
+        recipient_roles = [
+            RoleEnum.ADMIN,
+            RoleEnum.HR,
+        ]
+
+    recipients = (
+        db.query(User)
+        .filter(
+            User.company_id == company_id,
+            User.is_active.is_(True),
+            User.role.in_(recipient_roles),
+        )
+        .all()
+    )
+
+    for recipient in recipients:
+
+        # Check whether notification already exists
+        existing_notification = (
+            db.query(ExpenseNotification)
+            .filter(
+                ExpenseNotification.user_id == recipient.user_id,
+                ExpenseNotification.expense_id == expense_id,
+                ExpenseNotification.notification_type == "expense_created",
+            )
+            .first()
+        )
+
+        if existing_notification:
+            continue
+
+        notification = ExpenseNotification(
+            user_id=recipient.user_id,
+            expense_id=expense_id,
+            notification_type="expense_created",
+            title="New Expense Submitted",
+            message=(
+                f"Expense #{expense_id} has been submitted "
+                f"and is awaiting approval."
+            ),
+        )
+
+        db.add(notification)
+
+    db.commit()
+
+
+# GET LOGGED-IN USER'S EXPENSE NOTIFICATIONS
+@router.get(
+    "/notifications",
+    response_model=list[ExpenseNotificationOut],
+)
+def get_expense_notifications(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    company_id = get_company_id(scope)
+
+    notifications = (
+        db.query(ExpenseNotification)
+        .join(
+            User,
+            ExpenseNotification.user_id == User.user_id,
+        )
+        .filter(
+            ExpenseNotification.user_id == current_user.user_id,
+            User.company_id == company_id,
+        )
+        .order_by(ExpenseNotification.created_at.desc())
+        .all()
+    )
+
+    return notifications
+
+
+# MARK EXPENSE NOTIFICATION AS READ
+@router.put(
+    "/notifications/{notification_id}/read",
+    response_model=ExpenseNotificationOut,
+)
+def mark_expense_notification_as_read(
+    notification_id: int = Path(..., gt=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    company_id = get_company_id(scope)
+
+    notification = (
+        db.query(ExpenseNotification)
+        .join(
+            User,
+            ExpenseNotification.user_id == User.user_id,
+        )
+        .filter(
+            ExpenseNotification.notification_id == notification_id,
+            ExpenseNotification.user_id == current_user.user_id,
+            User.company_id == company_id,
+        )
+        .first()
+    )
+
+    if notification is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Notification not found.",
+        )
+
+    notification.is_read = True
+    db.commit()
+    db.refresh(notification)
+
+    return notification
+
+
 # FIXED EXPENSE CATEGORIES
 @router.get("/categories")
 def get_expense_categories(
@@ -145,6 +272,13 @@ def create_expense_record(
                 "amount, or vendor for this company."
             ),
         )
+
+    create_expense_notifications(
+        db=db,
+        expense_id=created.expense_id,
+        company_id=get_company_id(scope),
+        creator_role=current_user.role,
+    )
 
     return created
 
@@ -451,6 +585,16 @@ def approve_expense_record(
             detail="Expense not found.",
         )
 
+    # HR cannot approve expenses created by HR users
+    if (
+        existing_expense.user.role == RoleEnum.HR
+        and current_user.role != RoleEnum.ADMIN
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Admin can approve HR expenses.",
+        )
+
     if existing_expense.status != "Pending":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -486,6 +630,17 @@ def approve_expense_record(
                 "than zero and cannot exceed the expense amount."
             ),
         )
+
+    db.add(
+        ExpenseNotification(
+            user_id=existing_expense.user_id,
+            expense_id=existing_expense.expense_id,
+            notification_type="expense_approved",
+            title="Expense Approved",
+            message=f"Your expense #{existing_expense.expense_id} has been approved.",
+        )
+    )
+    db.commit()
 
     return expense
 
@@ -526,6 +681,16 @@ def reject_expense_record(
             detail="Expense not found.",
         )
 
+    # HR cannot reject expenses created by HR users
+    if (
+        existing_expense.user.role == RoleEnum.HR
+        and current_user.role != RoleEnum.ADMIN
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Admin can reject HR expenses.",
+        )
+
     if existing_expense.status != "Pending":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -553,6 +718,20 @@ def reject_expense_record(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unable to reject expense.",
         )
+
+    db.add(
+        ExpenseNotification(
+            user_id=existing_expense.user_id,
+            expense_id=existing_expense.expense_id,
+            notification_type="expense_rejected",
+            title="Expense Rejected",
+            message=(
+                f"Your expense #{existing_expense.expense_id} "
+                f"has been rejected. Reason: {reason}"
+            ),
+        )
+    )
+    db.commit()
 
     return expense
 

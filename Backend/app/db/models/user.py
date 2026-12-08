@@ -90,6 +90,11 @@ class User(Base):
     meeting_notifications = relationship("MeetingNotification", back_populates="user", cascade="all, delete-orphan")
     chat_notifications = relationship("ChatNotification", foreign_keys="ChatNotification.user_id", back_populates="user", cascade="all, delete-orphan")
     company_holiday_notifications = relationship("CompanyHolidayNotification", back_populates="user", cascade="all, delete-orphan")
+    expense_notifications = relationship(
+        "ExpenseNotification",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
     # Chat-related relationships
     created_chat_sessions = relationship(
