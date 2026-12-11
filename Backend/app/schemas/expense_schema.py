@@ -197,3 +197,15 @@ class ExpenseOut(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ExpenseNotificationOut(BaseModel):
+    notification_id: int
+    expense_id: int | None = None
+    notification_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

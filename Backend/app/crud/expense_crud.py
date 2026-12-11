@@ -3,14 +3,13 @@ from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy import func, extract
+from sqlalchemy.orm import Session, joinedload
 
-from app.db.models.expense import Expense
 from app.db.models.expense import Expense
 from app.db.models.vendor import Vendor
+from app.db.models.user import User
 from app.enums import ExpenseCategoryEnum
-
 
 EXPENSE_CATEGORIES = [
     category.value for category in ExpenseCategoryEnum
@@ -564,3 +563,61 @@ def get_expense_dashboard(
         "status_summary": status_summary,
         "category_summary": category_summary,
     }
+
+
+# GET EXPENSE REPORT DATA
+def get_expense_report_data(
+    db: Session,
+    company_id: int,
+    branch_id: int | None = None,
+    status_filter: str | None = None,
+    month: int | None = None,
+    category: str | None = None,
+):
+    query = (
+        db.query(Expense)
+        .options(
+            joinedload(Expense.user)
+        )
+        .join(
+            User,
+            Expense.user_id == User.user_id,
+        )
+        .filter(
+            Expense.company_id == company_id,
+            User.company_id == company_id,
+        )
+    )
+
+    # Branch-level filtering
+    if branch_id is not None:
+        query = query.filter(
+            User.branch_id == branch_id
+        )
+
+    # Status filtering
+    if status_filter:
+        query = query.filter(
+            Expense.status == status_filter
+        )
+
+    # Month filtering
+    if month is not None:
+        query = query.filter(
+            extract("month", Expense.expense_date) == month
+        )
+
+    # Category filtering
+    if category:
+        query = query.filter(
+            Expense.category == category
+        )
+
+    return (
+        query
+        .order_by(
+            Expense.expense_date.desc(),
+            Expense.expense_id.desc(),
+        )
+        .all()
+    )

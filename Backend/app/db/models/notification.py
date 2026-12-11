@@ -130,3 +130,36 @@ class CompanyHolidayNotification(Base):
     created_at = Column(DateTime, default=now_ist, nullable=False)
 
     user = relationship("User", back_populates="company_holiday_notifications")
+
+class ExpenseNotification(Base):
+    __tablename__ = "expense_notifications"
+
+    notification_id = Column(Integer, primary_key=True, index=True)
+
+    user_id = Column(
+        Integer,
+        ForeignKey("users.user_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    expense_id = Column(
+        Integer,
+        ForeignKey("expenses.expense_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    notification_type = Column(String(100), nullable=False)
+    title = Column(String(255), nullable=False)
+    message = Column(Text, nullable=False)
+
+    is_read = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=now_ist)
+
+    user = relationship(
+        "User",
+        back_populates="expense_notifications",
+    )
+
+    expense = relationship("Expense")
