@@ -705,24 +705,37 @@ def update_project_status(
     scope: dict = Depends(get_tenant_scope),
 ):
     """
-    Activate/deactivate a project (is_active flag).
+    Update a project's workflow `status` and/or active flag (`is_active`).
 
-    Only Admin/HR can toggle project active status.
+    Only Admin/HR can call this endpoint.
     """
     _assert_current_in_scope(db, current_user, scope)
     project = _ensure_project_exists(db, project_id, scope=scope)
 
-    project.is_active = payload.is_active
+    if payload.is_active is not None:
+        project.is_active = payload.is_active
+    if payload.status is not None:
+        project.status = payload.status
     db.commit()
     db.refresh(project)
-    action = "activated" if payload.is_active else "deactivated"
+
+    if payload.is_active is not None and payload.status is not None:
+        action_text = (
+            f"{'activated' if payload.is_active else 'deactivated'} "
+            f"and updated status to '{payload.status}' for"
+        )
+    elif payload.is_active is not None:
+        action_text = "activated" if payload.is_active else "deactivated"
+    else:
+        action_text = f"updated status to '{payload.status}' for"
+
     _notify_project_members(
         db,
         project=project,
         actor=current_user,
         notification_type="Project Status Changed",
         title="Project Status Changed",
-        message=f"{current_user.name} {action} project '{project.name}'.",
+        message=f"{current_user.name} {action_text} project '{project.name}'.",
         scope=scope,
     )
 
