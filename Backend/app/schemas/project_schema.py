@@ -1,7 +1,9 @@
 from datetime import date, datetime
 from typing import Optional, Literal
 
-from pydantic import BaseModel, Field, constr
+from pydantic import BaseModel, Field, constr, model_validator
+
+ProjectStatusLiteral = Literal["planned", "in_progress", "completed", "archived", "cancelled"]
 
 
 class ProjectBase(BaseModel):
@@ -22,14 +24,14 @@ class ProjectCreate(ProjectBase):
 class ProjectUpdate(BaseModel):
     name: Optional[constr(min_length=3, max_length=255, strip_whitespace=True)] = None
     description: Optional[constr(max_length=5000, strip_whitespace=True)] = None
-    status: Optional[Literal["planned", "in_progress", "completed", "archived", "cancelled"]] = None
+    status: Optional[ProjectStatusLiteral] = None
     start_date: Optional[date] = None
     end_date: Optional[date] = None
 
 
 class ProjectOut(ProjectBase):
     project_id: int = Field(..., gt=0)
-    status: Literal["planned", "in_progress", "completed", "archived", "cancelled"]
+    status: ProjectStatusLiteral
     is_active: bool
     person_in_charge_id: Optional[int] = Field(None, gt=0)
     person_in_charge_name: Optional[str] = None
@@ -45,8 +47,15 @@ class ProjectOut(ProjectBase):
 
 
 class ProjectStatusUpdate(BaseModel):
-    """Schema for toggling project active status"""
-    is_active: bool
+    """Schema for updating a project's workflow status and/or active flag."""
+    is_active: Optional[bool] = None
+    status: Optional[ProjectStatusLiteral] = None
+
+    @model_validator(mode="after")
+    def validate_at_least_one_field(self):
+        if self.is_active is None and self.status is None:
+            raise ValueError("Provide at least one of 'is_active' or 'status'")
+        return self
 
 
 class ProjectNotificationOut(BaseModel):

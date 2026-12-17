@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional, Union, Literal
 from pathlib import Path
-from app.utils.employee_status import is_ex_employee
+from app.utils.employee_status import is_ex_employee, is_current_month_joinee
 from app.schemas.user_schema import (
     UserCreate,
     UserOut,
@@ -36,8 +36,8 @@ from app.crud.user_crud import (
     get_user_scoped,
     export_users_pdf,
     export_users_csv,
-    resolve_joining_period_bounds,
 )
+from app.crud.department_crud import list_departments
 from app.db.database import get_db
 from app.dependencies import require_roles, get_current_user, get_tenant_scope
 from app.enums import GenderEnum, RoleEnum
@@ -614,21 +614,9 @@ def get_all_employees_public(
     search: Optional[str] = Query(None, description="Search by name, email or department"),
     department: Optional[str] = Query(None, description="Filter by department"),
     role: Optional[RoleEnum] = Query(None, description="Filter by role"),
-    is_active: Literal["true", "false", "all", "ex-employee"] = Query(
+    is_active: Literal["true", "false", "all", "ex-employee", "joinee"] = Query(
         "all",
-        description="Filter by status: 'true', 'false', 'ex-employee', or 'all' (default)",
-    ),
-    joining_month: Optional[int] = Query(
-        None,
-        ge=1,
-        le=12,
-        description="Filter joinees by specific month (1-12)",
-    ),
-    joining_year: Optional[int] = Query(
-        None,
-        ge=2000,
-        le=2099,
-        description="Filter joinees by 4-digit year (defaults to current year when joining_month is provided)",
+        description="Filter by status: 'true', 'false', 'ex-employee', 'joinee' (active current-month joinees), or 'all' (default)",
     ),
 ):
     """
@@ -738,6 +726,8 @@ def get_all_employees_public(
     # Apply status filter. Ex-employees are exclusive and excluded from other status buckets.
     if is_active == "ex-employee":
         employees = [emp for emp in employees if is_ex_employee(emp)]
+    elif is_active == "joinee":
+        employees = [emp for emp in employees if is_current_month_joinee(emp)]
     elif is_active == "all":
         employees = [emp for emp in employees if not is_ex_employee(emp)]
     else:
@@ -745,16 +735,6 @@ def get_all_employees_public(
         employees = [
             emp for emp in employees
             if not is_ex_employee(emp) and getattr(emp, "is_active", True) == is_active_bool
-        ]
-
-    # Apply joinee month/year filter
-    joining_bounds = resolve_joining_period_bounds(joining_month, joining_year)
-    if joining_bounds is not None:
-        join_start, join_end = joining_bounds
-        employees = [
-            emp for emp in employees
-            if getattr(emp, "joining_date", None) is not None
-            and join_start <= emp.joining_date.replace(tzinfo=None) < join_end
         ]
 
     return _sanitize_users_response(employees)
@@ -1202,18 +1182,78 @@ def _validate_export_target_user(
         )
 
 
-def _joining_filename_part(
-    joining_month: Optional[int],
-    joining_year: Optional[int],
-) -> Optional[str]:
-    """Build export filename segment for an active joinee filter."""
-    bounds = resolve_joining_period_bounds(joining_month, joining_year)
-    if bounds is None:
-        return None
-    start_dt, _ = bounds
-    if joining_month is not None:
-        return f"joinee_{start_dt.year}_{joining_month:02d}"
-    return f"joinee_{start_dt.year}"
+def _get_valid_company_departments(db: Session, scope: dict) -> dict[str, str]:
+    """Return {lowercase_name: display_name} of valid departments in tenant scope."""
+    valid: dict[str, str] = {}
+    for dept in list_departments(
+        db,
+        company_id=int(scope["company_id"]),
+        branch_id=scope.get("branch_id"),
+    ):
+        name = (getattr(dept, "name", None) or "").strip()
+        if name:
+            valid.setdefault(name.lower(), name)
+
+    for user in list_users_scoped(db, scope["company_id"], scope.get("branch_id")):
+        for token in department_tokens_lower(getattr(user, "department", None)):
+            if token and token not in valid:
+                valid[token] = normalize_department_string(token) or token
+    return valid
+
+
+def _resolve_export_filters(
+    db: Session,
+    current_user: User,
+    scope: dict,
+    *,
+    user_id: Optional[int],
+    department: Optional[str],
+    role: Optional[RoleEnum],
+) -> tuple[Optional[List[str]], Optional[str], List[int], List[RoleEnum]]:
+    """Validate export filters and return (department_filters, role_value, exclude_user_ids, exclude_roles)."""
+    if user_id is not None:
+        _validate_export_target_user(db, user_id, current_user, scope)
+
+    department_filters: Optional[List[str]] = None
+    if department is not None:
+        tokens = [p.strip() for p in department.split(",") if p and p.strip()]
+        if not tokens:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="At least one non-empty department value must be provided when using the department filter",
+            )
+        valid_depts = _get_valid_company_departments(db, scope)
+        invalid = [t for t in tokens if t.lower() not in valid_depts]
+        if invalid:
+            available = ", ".join(sorted(valid_depts.values())) if valid_depts else "none"
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid department(s): {', '.join(invalid)}. Valid company departments: {available}",
+            )
+        department_filters = tokens
+
+    role_value: Optional[str] = None
+    if role is not None:
+        if current_user.role == RoleEnum.ADMIN and role == RoleEnum.ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin role filter is not allowed for Admin users",
+            )
+        if current_user.role == RoleEnum.HR and role in {RoleEnum.ADMIN, RoleEnum.HR}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin and HR role filters are not allowed for HR users",
+            )
+        role_value = role.value
+
+    exclude_user_ids = [current_user.user_id]
+    exclude_roles: List[RoleEnum] = []
+    if current_user.role == RoleEnum.ADMIN:
+        exclude_roles.append(RoleEnum.ADMIN)
+    elif current_user.role == RoleEnum.HR:
+        exclude_roles.extend([RoleEnum.ADMIN, RoleEnum.HR])
+
+    return department_filters, role_value, exclude_user_ids, exclude_roles
 
 
 @router.get("/export/pdf", summary="Download user details as PDF with optional filters")
@@ -1221,13 +1261,11 @@ def download_users_pdf(
     user_id: Optional[int] = Query(None, description="Export a single employee by user ID"),
     department: Optional[str] = Query(
         None,
-        description="Filter by department. Supports comma-separated values (e.g. 'Sales,HR,IT'). Matches users who have at least one of these departments."
+        description="Filter by valid company department name(s). Supports comma-separated values (e.g. 'Sales,HR,IT'). Use /{company_slug}/departments/names for dropdown options."
     ),
-    role: Optional[str] = Query(None, description="Filter by role (e.g., ADMIN, HR, MANAGER, EMPLOYEE)"),
+    role: Optional[RoleEnum] = Query(None, description="Filter by role"),
     designation: Optional[str] = Query(None, description="Filter by designation"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
-    joining_month: Optional[int] = Query(None, ge=1, le=12, description="Filter joinees by specific month (1-12)"),
-    joining_year: Optional[int] = Query(None, ge=2000, le=2099, description="Filter joinees by 4-digit year (defaults to current year when joining_month is provided)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
@@ -1241,68 +1279,28 @@ def download_users_pdf(
     - HR: Cannot see admins, self, and other HRs. Cannot filter by ADMIN or HR roles.
     
     Filters:
-    - department: Filter by department name(s). Comma-separated values (e.g. 'Sales,HR'). Matches users who have at least one of these departments (including users with multiple departments).
-    - role: Filter by role (HR, MANAGER, TEAM_LEAD, EMPLOYEE for Admin; MANAGER, TEAM_LEAD, EMPLOYEE for HR)
+    - department: Filter by valid company department name(s). Comma-separated values (e.g. 'Sales,HR').
+    - role: Filter by role (HR, Manager, TeamLead, Employee for Admin; Manager, TeamLead, Employee for HR)
     - designation: Filter by designation
     - status: Filter by active status (true for active, false for inactive)
     - user_id: Export a single employee by database user ID
     
     When no filters are provided, returns the full employee directory.
     """
-    if user_id is not None:
-        _validate_export_target_user(db, user_id, current_user, scope)
-
-    # Parse comma-separated department values
-    department_filters: Optional[List[str]] = None
-    if department:
-        tokens = [p.strip() for p in department.split(",") if p and p.strip()]
-        if not tokens:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one non-empty department value must be provided when using the department filter"
-            )
-        department_filters = tokens
-
-    # Validate role filter based on user's role
-    if role:
-        # Normalize role string to match RoleEnum
-        normalized_role = role.strip().upper()
-        role_enum = None
-        for r in RoleEnum:
-            if r.value.upper() == normalized_role or r.name.upper() == normalized_role:
-                role_enum = r
-                break
-        
-        if role_enum:
-            # Admin cannot filter by ADMIN role
-            if current_user.role == RoleEnum.ADMIN and role_enum == RoleEnum.ADMIN:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin role filter is not allowed for Admin users"
-                )
-            # HR cannot filter by ADMIN or HR roles
-            elif current_user.role == RoleEnum.HR and role_enum in {RoleEnum.ADMIN, RoleEnum.HR}:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin and HR role filters are not allowed for HR users"
-                )
-    
-    # Apply role-based exclusions
-    exclude_user_ids = [current_user.user_id]
-    exclude_roles = []
-    
-    if current_user.role == RoleEnum.ADMIN:
-        # Admin cannot see self and other admins
-        exclude_roles.append(RoleEnum.ADMIN)
-    elif current_user.role == RoleEnum.HR:
-        # HR cannot see admins, self, and other HRs
-        exclude_roles.extend([RoleEnum.ADMIN, RoleEnum.HR])
+    department_filters, role_value, exclude_user_ids, exclude_roles = _resolve_export_filters(
+        db,
+        current_user,
+        scope,
+        user_id=user_id,
+        department=department,
+        role=role,
+    )
     
     try:
         pdf_buffer = export_users_pdf(
             db=db,
             departments=department_filters,
-            role=role,
+            role=role_value,
             designation=designation,
             status=active_status,
             user_id=user_id,
@@ -1310,8 +1308,6 @@ def download_users_pdf(
             exclude_roles=exclude_roles,
             company_id=scope["company_id"],
             branch_id=scope.get("branch_id"),
-            joining_month=joining_month,
-            joining_year=joining_year,
         )
         
         # Build filename based on filters
@@ -1320,15 +1316,12 @@ def download_users_pdf(
             filename_parts.append(f"user_{user_id}")
         if department_filters:
             filename_parts.append(f"dept_{'-'.join(department_filters)}")
-        if role:
-            filename_parts.append(f"role_{role}")
+        if role_value:
+            filename_parts.append(f"role_{role_value}")
         if designation:
             filename_parts.append(f"desig_{designation}")
         if active_status is not None:
             filename_parts.append(f"status_{'active' if active_status else 'inactive'}")
-        joinee_part = _joining_filename_part(joining_month, joining_year)
-        if joinee_part:
-            filename_parts.append(joinee_part)
         
         filename = "_".join(filename_parts) + ".pdf"
         
@@ -1351,12 +1344,10 @@ def download_users_csv(
     user_id: Optional[int] = Query(None, description="Export a single employee by user ID"),
     department: Optional[str] = Query(
         None,
-        description="Filter by department. Supports comma-separated values (e.g. 'Sales,HR,IT'). Matches users who have at least one of these departments."
+        description="Filter by valid company department name(s). Supports comma-separated values (e.g. 'Sales,HR,IT'). Use /{company_slug}/departments/names for dropdown options."
     ),
-    role: Optional[str] = Query(None, description="Filter by role"),
+    role: Optional[RoleEnum] = Query(None, description="Filter by role"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
-    joining_month: Optional[int] = Query(None, ge=1, le=12, description="Filter joinees by specific month (1-12)"),
-    joining_year: Optional[int] = Query(None, ge=2000, le=2099, description="Filter joinees by 4-digit year (defaults to current year when joining_month is provided)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
@@ -1371,71 +1362,29 @@ def download_users_csv(
     
     Filters:
     - user_id: Export a single employee by database user ID
-    - department: Filter by department name(s). Comma-separated values (e.g. 'Sales,HR'). Matches users who have at least one of these departments (including users with multiple departments).
-    - role: Filter by role (HR, MANAGER, TEAM_LEAD, EMPLOYEE for Admin; MANAGER, TEAM_LEAD, EMPLOYEE for HR)
+    - department: Filter by valid company department name(s). Comma-separated values (e.g. 'Sales,HR').
+    - role: Filter by role (HR, Manager, TeamLead, Employee for Admin; Manager, TeamLead, Employee for HR)
     - status: Filter by active status (true for active, false for inactive)
     """
-    if user_id is not None:
-        _validate_export_target_user(db, user_id, current_user, scope)
-
-    # Parse comma-separated department values
-    department_filters: Optional[List[str]] = None
-    if department:
-        tokens = [p.strip() for p in department.split(",") if p and p.strip()]
-        if not tokens:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one non-empty department value must be provided when using the department filter"
-            )
-        department_filters = tokens
-
-    # Validate role filter based on user's role
-    if role:
-        # Normalize role string to match RoleEnum
-        normalized_role = role.strip().upper()
-        role_enum = None
-        for r in RoleEnum:
-            if r.value.upper() == normalized_role or r.name.upper() == normalized_role:
-                role_enum = r
-                break
-        
-        if role_enum:
-            # Admin cannot filter by ADMIN role
-            if current_user.role == RoleEnum.ADMIN and role_enum == RoleEnum.ADMIN:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin role filter is not allowed for Admin users"
-                )
-            # HR cannot filter by ADMIN or HR roles
-            elif current_user.role == RoleEnum.HR and role_enum in {RoleEnum.ADMIN, RoleEnum.HR}:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin and HR role filters are not allowed for HR users"
-                )
-    
-    # Apply role-based exclusions
-    exclude_user_ids = [current_user.user_id]
-    exclude_roles = []
-    
-    if current_user.role == RoleEnum.ADMIN:
-        # Admin cannot see self and other admins
-        exclude_roles.append(RoleEnum.ADMIN)
-    elif current_user.role == RoleEnum.HR:
-        # HR cannot see admins, self, and other HRs
-        exclude_roles.extend([RoleEnum.ADMIN, RoleEnum.HR])
+    department_filters, role_value, exclude_user_ids, exclude_roles = _resolve_export_filters(
+        db,
+        current_user,
+        scope,
+        user_id=user_id,
+        department=department,
+        role=role,
+    )
     
     csv_buffer = export_users_csv(
         db=db,
         departments=department_filters,
-        role=role,
+        role=role_value,
         status=active_status,
         user_id=user_id,
         exclude_user_ids=exclude_user_ids,
         exclude_roles=exclude_roles,
         company_id=scope["company_id"],
         branch_id=scope.get("branch_id"),
-        joining_month=joining_month,
-        joining_year=joining_year,
     )
     
     # Build filename based on filters
@@ -1444,13 +1393,10 @@ def download_users_csv(
         filename_parts.append(f"user_{user_id}")
     if department_filters:
         filename_parts.append(f"dept_{'-'.join(department_filters)}")
-    if role:
-        filename_parts.append(f"role_{role}")
+    if role_value:
+        filename_parts.append(f"role_{role_value}")
     if active_status is not None:
         filename_parts.append(f"status_{'active' if active_status else 'inactive'}")
-    joinee_part = _joining_filename_part(joining_month, joining_year)
-    if joinee_part:
-        filename_parts.append(joinee_part)
     
     filename = "_".join(filename_parts) + ".csv"
 
