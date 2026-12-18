@@ -15,6 +15,7 @@ from typing import Optional, List, Dict, Any, Union, Tuple, Literal
 from decimal import Decimal
 from pydantic import BaseModel, ValidationError
 import base64
+from app.crud.leave_calendar_crud import list_holidays
 import os
 import shutil
 from io import BytesIO
@@ -95,6 +96,32 @@ def _team_lead_can_view_user_attendance(
     if target_user_id == team_lead.user_id:
         return True
     return target_user_id in _team_lead_peer_employee_ids(db, team_lead, scope)
+
+def validate_attendance_day(db: Session, user: User):
+    current_ist = now_ist()
+    today = current_ist.date()
+
+    # Weekend validation
+    if current_ist.weekday() in (5, 6):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attendance marking is unavailable on weekends (Saturday & Sunday)."
+        )
+
+    # Official holiday validation
+    holidays = list_holidays(
+        db,
+        company_id=int(user.company_id),
+        start=today,
+        end=today,
+        branch_id=getattr(user, "branch_id", None)
+    )
+
+    if holidays:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attendance marking is unavailable today due to an official holiday."
+        )
 
 # Logout endpoint that handles pause/resume functionality
 class LogoutPayload(BaseModel):
@@ -1369,6 +1396,7 @@ async def employee_check_in_json(
                 detail="User is not assigned to a company",
             )
         company_id = int(user.company_id)
+        validate_attendance_day(db, user)
 
         selfie_path = None
         if payload.selfie:
@@ -1642,6 +1670,7 @@ async def employee_check_out_json(
                 detail="User is not assigned to a company",
             )
         company_id = int(user.company_id)
+        validate_attendance_day(db, user)
 
         selfie_path = None
         if payload.selfie:

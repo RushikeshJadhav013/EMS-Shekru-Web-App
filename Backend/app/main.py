@@ -10,6 +10,9 @@ from sqlalchemy.orm import Session
 from app.db.database import engine, SessionLocal, Base
 from app.realtime.socketio_app import socket_app
 from app.dependencies import get_tenant_scope
+from app.routes.livekit_webhook_routes import router as livekit_webhook_router
+import asyncio
+from app.services.call_reliability import cleanup_retry_loop
 
 # Import models so SQLAlchemy knows about all tables before create_all
 from app.db.models import (  # noqa: F401
@@ -31,6 +34,7 @@ from app.db.models import (  # noqa: F401
     project,
     project_member,
     meeting,
+    call,
     company,
     company_branch,
     branch_admin_assignment,
@@ -38,7 +42,7 @@ from app.db.models import (  # noqa: F401
     vendor,
     expense_document,
 )
-
+from app.db.models import call_reliability
 from app.db.models.vendor import Vendor
 from app.db.models.expense_document import ExpenseDocument
 
@@ -66,6 +70,7 @@ from app.routes import (
     company_branch_routes,
     branch_admin_assignment_routes,
     chat_routes,
+    call_routes,
     wfh_routes,
     salary_routes,  # Salary slip and increment letter routes
     interview_feedback_routes,
@@ -275,6 +280,69 @@ def create_initial_super_admin():
     finally:
         db.close()
 
+# -------------------------------------------------
+# Call background workers
+# -------------------------------------------------
+
+_call_timeout_recovery_task = None
+_call_cleanup_retry_task = None
+
+
+@app.on_event("startup")
+async def start_call_background_workers():
+    global _call_timeout_recovery_task
+    global _call_cleanup_retry_task
+
+    # Call timeout recovery worker
+    if (
+        _call_timeout_recovery_task is None
+        or _call_timeout_recovery_task.done()
+    ):
+        _call_timeout_recovery_task = asyncio.create_task(
+            call_routes.call_timeout_recovery_loop()
+        )
+
+    # LiveKit cleanup retry worker
+    if (
+        _call_cleanup_retry_task is None
+        or _call_cleanup_retry_task.done()
+    ):
+        _call_cleanup_retry_task = asyncio.create_task(
+            cleanup_retry_loop()
+        )
+
+    print("✅ Call timeout recovery worker started")
+    print("✅ LiveKit cleanup retry worker started")
+
+
+@app.on_event("shutdown")
+async def stop_call_background_workers():
+    global _call_timeout_recovery_task
+    global _call_cleanup_retry_task
+
+    tasks = [
+        _call_timeout_recovery_task,
+        _call_cleanup_retry_task,
+    ]
+
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                print("Call background worker shutdown error:", repr(exc))
+
+    _call_timeout_recovery_task = None
+    _call_cleanup_retry_task = None
+
+    print("✅ Call timeout recovery worker stopped")
+    print("✅ LiveKit cleanup retry worker stopped")
+
+    
 # ✅ Serve static files (profile photos, selfies, etc.)
 os.makedirs("static", exist_ok=True)
 os.makedirs("static/profile_photos", exist_ok=True)
@@ -322,6 +390,7 @@ app.add_middleware(
 # -------------------------------------------------------------------
 # Platform routers (no company_slug) — auth, companies, super-admin, etc.
 # -------------------------------------------------------------------
+app.include_router(livekit_webhook_router)
 app.include_router(auth_routes.router)
 app.include_router(super_admin_routes.router)
 app.include_router(subscription_routes.router)
@@ -356,6 +425,7 @@ tenant_router.include_router(shift_routes.router)
 tenant_router.include_router(department_routes.router)
 tenant_router.include_router(report_routes.router)
 tenant_router.include_router(chat_routes.router)
+tenant_router.include_router(call_routes.router)
 tenant_router.include_router(wfh_routes.router)
 tenant_router.include_router(salary_routes.router)
 tenant_router.include_router(interview_feedback_routes.router)

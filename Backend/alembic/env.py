@@ -32,12 +32,17 @@ from app.db.models.company_branch import CompanyBranch
 from app.db.models.super_admin import SuperAdmin
 from app.db.models.leave_calendar import CompanyHoliday
 from app.db.models.meeting import Meeting
+from app.db.models.call import Call, CallParticipant
 from app.db.models.project import Project
 from app.db.models.wfh_request import WFHRequest
 from app.db.models.expense import Expense
 from app.db.models.expense_document import ExpenseDocument
 from app.db.models.vendor import Vendor
 
+from app.db.models.call_reliability import (
+    LiveKitWebhookEvent,
+    CallCleanupJob,
+)
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
