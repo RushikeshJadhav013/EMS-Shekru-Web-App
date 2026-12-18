@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     REDIS_URL: str = os.getenv("REDIS_URL", "")
     OTP_REDIS_KEY_PREFIX: str = os.getenv("OTP_REDIS_KEY_PREFIX", "staffly:otp:")
 
+    LIVEKIT_URL: str = ""
+    LIVEKIT_API_KEY: str = ""
+    LIVEKIT_API_SECRET: str = ""
+
     @property
     def use_redis_for_otp(self) -> bool:
         return bool(self.REDIS_URL and self.REDIS_URL.strip())
@@ -79,7 +83,7 @@ class Settings(BaseSettings):
     class Config:
         # Load env file based on ENVIRONMENT variable or ENV_FILE override
         # Production: ENV_FILE=.env.production python main.py
-        env_file = os.getenv("ENV_FILE", ".env.testing")
+        env_file = os.getenv("ENV_FILE", ".env")
         extra = "ignore"  # Ignore extra fields in env files for backward compatibility
  
 def get_ist_now() -> datetime:
