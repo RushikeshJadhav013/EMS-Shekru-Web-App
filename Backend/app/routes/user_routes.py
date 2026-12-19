@@ -399,18 +399,18 @@ def register_employee(
     department: str = Form(...),
     designation: str = Form(...),
     phone: str = Form(...),
-    alternate_phone: str = Form(...),
+    alternate_phone: Optional[str] = Form(None),
     address: str = Form(...),
     role: RoleEnum = Form(RoleEnum.EMPLOYEE),
     gender: str = Form(...),
-    resignation_date: datetime = Form(...),
+    resignation_date: Optional[datetime] = Form(None),
     joining_date: datetime = Form(...),
     pan_card: str = Form(...),
     aadhar_card: str = Form(...),
     shift_type: str = Form(...),
     employee_type: str = Form(...),
-    manager_id: int = Form(...),
-    profile_photo: UploadFile = File(...),
+    manager_id: Optional[int] = Form(None),
+    profile_photo: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
@@ -506,7 +506,7 @@ def register_employee(
             )
 
     profile_photo_path = None
-    if profile_photo:
+    if profile_photo and profile_photo.filename:
         # Create a directory to store profile photos if it doesn't exist
         UPLOAD_DIR = "static/profile_photos"
         os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -1200,27 +1200,6 @@ def _get_valid_company_departments(db: Session, scope: dict) -> dict[str, str]:
     return valid
 
 
-def _parse_role_enum_insensitive(raw: Optional[str]) -> Optional[RoleEnum]:
-    """Parse a RoleEnum value case-insensitively (also accepts enum names like TEAM_LEAD)."""
-    if raw is None:
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    normalized = cleaned.lower().replace(" ", "").replace("_", "").replace("-", "")
-    for member in RoleEnum:
-        if (
-            member.value.lower().replace("_", "") == normalized
-            or member.name.lower().replace("_", "") == normalized
-        ):
-            return member
-    valid_roles = ", ".join(r.value for r in RoleEnum)
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail=f"Invalid role '{cleaned}'. Valid roles: {valid_roles}",
-    )
-
-
 def _resolve_export_filters(
     db: Session,
     current_user: User,
@@ -1228,7 +1207,7 @@ def _resolve_export_filters(
     *,
     user_id: Optional[int],
     department: Optional[str],
-    role: Optional[str],
+    role: Optional[RoleEnum],
 ) -> tuple[Optional[List[str]], Optional[str], List[int], List[RoleEnum]]:
     """Validate export filters and return (department_filters, role_value, exclude_user_ids, exclude_roles)."""
     if user_id is not None:
@@ -1253,19 +1232,18 @@ def _resolve_export_filters(
         department_filters = tokens
 
     role_value: Optional[str] = None
-    parsed_role = _parse_role_enum_insensitive(role)
-    if parsed_role is not None:
-        if current_user.role == RoleEnum.ADMIN and parsed_role == RoleEnum.ADMIN:
+    if role is not None:
+        if current_user.role == RoleEnum.ADMIN and role == RoleEnum.ADMIN:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Admin role filter is not allowed for Admin users",
             )
-        if current_user.role == RoleEnum.HR and parsed_role in {RoleEnum.ADMIN, RoleEnum.HR}:
+        if current_user.role == RoleEnum.HR and role in {RoleEnum.ADMIN, RoleEnum.HR}:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Admin and HR role filters are not allowed for HR users",
             )
-        role_value = parsed_role.value
+        role_value = role.value
 
     exclude_user_ids = [current_user.user_id]
     exclude_roles: List[RoleEnum] = []
@@ -1284,11 +1262,7 @@ def download_users_pdf(
         None,
         description="Filter by valid company department name(s). Supports comma-separated values (e.g. 'Sales,HR,IT'). Use /{company_slug}/departments/names for dropdown options."
     ),
-    role: Optional[str] = Query(
-        None,
-        description="Filter by role (case-insensitive)",
-        json_schema_extra={"enum": [r.value for r in RoleEnum]},
-    ),
+    role: Optional[RoleEnum] = Query(None, description="Filter by role"),
     designation: Optional[str] = Query(None, description="Filter by designation"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
     db: Session = Depends(get_db),
@@ -1371,11 +1345,7 @@ def download_users_csv(
         None,
         description="Filter by valid company department name(s). Supports comma-separated values (e.g. 'Sales,HR,IT'). Use /{company_slug}/departments/names for dropdown options."
     ),
-    role: Optional[str] = Query(
-        None,
-        description="Filter by role (case-insensitive)",
-        json_schema_extra={"enum": [r.value for r in RoleEnum]},
-    ),
+    role: Optional[RoleEnum] = Query(None, description="Filter by role"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
