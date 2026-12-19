@@ -3,6 +3,7 @@ from io import BytesIO, StringIO
 from datetime import date, datetime
 from typing import Literal, Optional
 from html import escape
+from app.db.models.expense import Expense
 
 from fastapi.responses import StreamingResponse
 
@@ -311,16 +312,25 @@ def create_expense_record(
 )
 def list_expenses(
     db: Session = Depends(get_db),
-    current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
-    ),
+    current_user: User = Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
 ):
-    return get_expenses(
-        db=db,
-        company_id=get_company_id(scope),
-    )
+    company_id = get_company_id(scope)
 
+    if current_user.role in [RoleEnum.ADMIN, RoleEnum.HR]:
+        return get_expenses(
+            db=db,
+            company_id=company_id,
+        )
+
+    return (
+        db.query(Expense)
+        .filter(
+            Expense.company_id == company_id,
+            Expense.user_id == current_user.user_id,
+        )
+        .all()
+    )
 
 # EXPENSE REPORT - PDF / CSV
 @router.get("/report")
@@ -868,7 +878,7 @@ def export_expense_report(
 def expense_dashboard(
     db: Session = Depends(get_db),
     current_user: User = Depends(
-        require_roles(RoleEnum.ADMIN)
+         require_roles(RoleEnum.ADMIN, RoleEnum.HR)
     ),
     scope: dict = Depends(get_tenant_scope),
 ):
