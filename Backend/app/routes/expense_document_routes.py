@@ -1,6 +1,7 @@
 
 from pathlib import Path as FilePath
 from uuid import uuid4
+import mimetypes
 
 from fastapi import (
     APIRouter,
@@ -8,9 +9,11 @@ from fastapi import (
     File,
     HTTPException,
     Path as APIPath,
+    Query,
     UploadFile,
     status,
 )
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
@@ -49,8 +52,8 @@ ALLOWED_EXTENSIONS = {
     ".xlsx",
 }
 
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-CHUNK_SIZE = 1024 * 1024  # 1 MB
+MAX_FILE_SIZE = 10 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
 
 
 def get_company_id(scope: dict) -> int:
@@ -73,7 +76,80 @@ def check_expense_creator(expense, current_user: User):
         )
 
 
+def get_expense_document_file_path(
+    db: Session,
+    expense_id: int,
+    document_id: int,
+    company_id: int,
+):
+    expense = get_expense(
+        db=db,
+        expense_id=expense_id,
+        company_id=company_id,
+    )
+
+    if expense is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Expense not found.",
+        )
+
+    document = get_expense_document(
+        db=db,
+        document_id=document_id,
+        expense_id=expense_id,
+        company_id=company_id,
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Expense document not found.",
+        )
+
+    file_path = FilePath(document.document_path)
+
+    if not file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Expense document file not found on server.",
+        )
+
+    file_name = FilePath(
+        document.document_name or file_path.name
+    ).name
+
+    extension = FilePath(file_name).suffix.lower()
+
+    media_types = {
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".doc": "application/msword",
+        ".docx": (
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.document"
+        ),
+        ".xlsx": (
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        ),
+    }
+
+    media_type = (
+        media_types.get(extension)
+        or mimetypes.guess_type(file_name)[0]
+        or "application/octet-stream"
+    )
+
+    return file_path, file_name, media_type
+
+
+# ---------------------------------------------------------
 # UPLOAD DOCUMENT FOR PENDING EXPENSE
+# ---------------------------------------------------------
+
 @router.post(
     "/",
     response_model=ExpenseDocumentResponse,
@@ -202,7 +278,10 @@ def upload_expense_document(
         file.file.close()
 
 
-# LIST DOCUMENTS FOR AN EXPENSE - ADMIN ONLY
+# ---------------------------------------------------------
+# LIST DOCUMENTS FOR AN EXPENSE - ADMIN / HR
+# ---------------------------------------------------------
+
 @router.get(
     "/",
     response_model=list[ExpenseDocumentResponse],
@@ -230,7 +309,59 @@ def list_expense_documents(
     return documents
 
 
+# ---------------------------------------------------------
+# VIEW / DOWNLOAD EXPENSE DOCUMENT - SINGLE API
+# ---------------------------------------------------------
+
+@router.get(
+    "/{document_id}/file",
+    response_class=FileResponse,
+    responses={
+        200: {
+            "content": {
+                "application/pdf": {},
+                "image/png": {},
+                "image/jpeg": {},
+            }
+        }
+    },
+)
+def get_expense_document_file(
+    expense_id: int = APIPath(..., ge=1),
+    document_id: int = APIPath(..., ge=1),
+    mode: str = Query(
+        default="view",
+        pattern="^(view|download)$",
+    ),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    company_id = get_company_id(scope)
+
+    file_path, file_name, media_type = get_expense_document_file_path(
+        db=db,
+        expense_id=expense_id,
+        document_id=document_id,
+        company_id=company_id,
+    )
+
+    disposition = "inline" if mode == "view" else "attachment"
+
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=file_name,
+        content_disposition_type=disposition,
+    )
+
+
+# ---------------------------------------------------------
 # DELETE DOCUMENT - EXPENSE CREATOR ONLY
+# ---------------------------------------------------------
+
 @router.delete(
     "/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
