@@ -79,6 +79,7 @@ class VendorUpdate(BaseModel):
 class VendorResponse(BaseModel):
     vendor_id: int
     company_id: int
+    created_by: int | None = None
     vendor_name: str
     contact_person: str | None = None
     email: str | None = None

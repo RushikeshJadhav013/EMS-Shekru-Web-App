@@ -38,6 +38,7 @@ def create_vendor(
     return vendor_crud.create_vendor(
         db=db,
         company_id=int(scope["company_id"]),
+        created_by=current_user.user_id,
         vendor_name=payload.vendor_name,
         contact_person=payload.contact_person,
         email=payload.email,

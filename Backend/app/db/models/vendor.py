@@ -27,6 +27,13 @@ class Vendor(Base):
         index=True,
     )
 
+    created_by = Column(
+        Integer,
+        ForeignKey("users.user_id"),
+        nullable=True,
+        index=True,
+    )
+
     vendor_name = Column(String(150), nullable=False)
     contact_person = Column(String(100), nullable=True)
     email = Column(String(150), nullable=True)

@@ -55,6 +55,7 @@ def check_duplicate_vendor(
 def create_vendor(
     db: Session,
     company_id: int,
+    created_by: int,
     vendor_name: str,
     contact_person: str,
     email: str,
@@ -70,6 +71,7 @@ def create_vendor(
 
     vendor = Vendor(
         company_id=company_id,
+        created_by=created_by,
         vendor_name=vendor_name,
         contact_person=contact_person,
         email=email,
