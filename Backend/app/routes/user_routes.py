@@ -399,18 +399,18 @@ def register_employee(
     department: str = Form(...),
     designation: str = Form(...),
     phone: str = Form(...),
-    alternate_phone: str = Form(...),
+    alternate_phone: Optional[str] = Form(None),
     address: str = Form(...),
     role: RoleEnum = Form(RoleEnum.EMPLOYEE),
     gender: str = Form(...),
-    resignation_date: datetime = Form(...),
+    resignation_date: Optional[datetime] = Form(None),
     joining_date: datetime = Form(...),
     pan_card: str = Form(...),
     aadhar_card: str = Form(...),
     shift_type: str = Form(...),
     employee_type: str = Form(...),
-    manager_id: int = Form(...),
-    profile_photo: UploadFile = File(...),
+    manager_id: Optional[int] = Form(None),
+    profile_photo: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
@@ -506,7 +506,7 @@ def register_employee(
             )
 
     profile_photo_path = None
-    if profile_photo:
+    if profile_photo and profile_photo.filename:
         # Create a directory to store profile photos if it doesn't exist
         UPLOAD_DIR = "static/profile_photos"
         os.makedirs(UPLOAD_DIR, exist_ok=True)

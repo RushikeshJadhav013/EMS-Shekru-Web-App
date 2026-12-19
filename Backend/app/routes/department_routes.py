@@ -220,48 +220,54 @@ def sync_departments_from_users(
         for tok in tokens:
             if not tok:
                 continue
-            if tok in consolidated_departments:
-                consolidated_departments[tok]['count'] += 1
+            display_name = (normalize_department_string(tok) or tok).strip()[:255]
+            dept_key = display_name.lower()
+            if not dept_key:
+                continue
+            if dept_key in consolidated_departments:
+                consolidated_departments[dept_key]["count"] += 1
             else:
-                # store display name as normalized (First letter upper)
-                consolidated_departments[tok] = {
-                    'name': normalize_department_string(tok),
-                    'count': 1
+                consolidated_departments[dept_key] = {
+                    "name": display_name,
+                    "count": 1,
                 }
-    
+
     # Get existing departments
     # Restrict "existing departments" to the same tenant-derived scope to avoid cross-tenant collisions
     existing_departments = {
         dept.name.lower(): dept
         for dept in list_departments(db, company_id=scope["company_id"], branch_id=scope.get("branch_id"))
     }
-    
+    # Track all existing company codes (plus in-flight codes) to satisfy uq_departments_company_code
+    used_codes = {
+        (code or "").strip().upper()
+        for (code,) in db.query(Department.code).filter(Department.company_id == company_id).all()
+        if (code or "").strip()
+    }
+
     created_count = 0
     updated_count = 0
     departments_created = []
-    
+
     for dept_name_lower, dept_info in consolidated_departments.items():
-        dept_name_clean = dept_info['name']
-        user_count = dept_info['count']
-        
+        dept_name_clean = dept_info["name"]
+        user_count = dept_info["count"]
+
         if dept_name_lower not in existing_departments:
-            # Create new department
-            # Generate a code from the department name
-            code = ''.join(word[0].upper() for word in dept_name_clean.split()[:3])
-            if not code:
-                code = dept_name_clean[:3].upper()
-            
-            # Ensure code is unique
-            base_code = code
+            # Generate a unique code capped at 50 characters (tracking in-flight codes)
+            base_code = "".join(word[0].upper() for word in dept_name_clean.split()[:3])
+            if not base_code:
+                base_code = dept_name_clean[:3].upper()
+            base_code = base_code[:50]
+
+            code = base_code
             counter = 1
-            while (
-                db.query(Department)
-                .filter(Department.code == code, Department.company_id == company_id)
-                .first()
-            ):
-                code = f"{base_code}{counter}"
+            while code.upper() in used_codes:
+                suffix = str(counter)
+                code = f"{base_code[:50 - len(suffix)]}{suffix}"
                 counter += 1
-            
+            used_codes.add(code.upper())
+
             new_dept = Department(
                 company_id=company_id,
                 name=dept_name_clean,
@@ -273,6 +279,7 @@ def sync_departments_from_users(
                 location=None,
             )
             db.add(new_dept)
+            existing_departments[dept_name_lower] = new_dept
             departments_created.append(dept_name_clean)
             created_count += 1
         else:
@@ -281,7 +288,7 @@ def sync_departments_from_users(
             if existing_dept.employee_count != user_count:
                 existing_dept.employee_count = user_count
                 updated_count += 1
-    
+
     db.commit()
     
     return {
