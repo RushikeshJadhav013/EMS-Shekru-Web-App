@@ -232,21 +232,17 @@ def sync_departments_from_users(
                     "count": 1,
                 }
 
-    # Check all existing departments across the entire company (trimmed, case-insensitive)
-    company_departments = (
-        db.query(Department)
-        .filter(Department.company_id == company_id)
-        .all()
-    )
+    # Get existing departments
+    # Restrict "existing departments" to the same tenant-derived scope to avoid cross-tenant collisions
     existing_departments = {
-        (dept.name or "").strip().lower(): dept
-        for dept in company_departments
-        if (dept.name or "").strip()
+        dept.name.lower(): dept
+        for dept in list_departments(db, company_id=scope["company_id"], branch_id=scope.get("branch_id"))
     }
+    # Track all existing company codes (plus in-flight codes) to satisfy uq_departments_company_code
     used_codes = {
-        (dept.code or "").strip().upper()
-        for dept in company_departments
-        if (dept.code or "").strip()
+        (code or "").strip().upper()
+        for (code,) in db.query(Department.code).filter(Department.company_id == company_id).all()
+        if (code or "").strip()
     }
 
     created_count = 0
