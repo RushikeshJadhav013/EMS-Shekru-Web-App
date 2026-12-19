@@ -1989,6 +1989,7 @@ def get_today_attendance(
         return [r for r in records if r.get("user_id") in peer_ids]
 
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view attendance records")
+
 @router.get("/download/csv")
 def download_attendance_csv(
     user_id: Optional[int] = Query(None, description="Filter by user ID"),
@@ -1998,7 +1999,7 @@ def download_attendance_csv(
     department: Optional[str] = Query(None, description="Filter by department"),
     date_range: Optional[str] = Query(None, description="Optional date range: 'last_6_months' or 'last_1_year'"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
 ):
     """Download attendance data as a CSV file with optional filters. Only accessible by Admin."""
@@ -2069,7 +2070,7 @@ def download_attendance_pdf(
     quarter: Optional[int] = Query(None, ge=1, le=4, description="Quarter (1-4) for quarterly period"),
     year: Optional[int] = Query(None, description="Year for monthly or quarterly period"),
     department: Optional[str] = Query(None, description="Filter by department"),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     db: Session = Depends(get_db),
     scope: dict = Depends(get_tenant_scope),
 ):
@@ -3189,7 +3190,7 @@ def attendance_monthly_grid_report(
     year: int = Query(...),
     department: Optional[str] = Query(None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
 ):
     from app.crud.attendance_crud import build_monthly_attendance_grid
@@ -3211,7 +3212,7 @@ def download_monthly_grid_pdf(
     employee_id: Optional[str] = Query(None, description="Filter by employee ID"),
     status: Optional[str] = Query(None, description="Filter by status (Present/Absent/Leave/WFH)"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+   current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
 ):
     from app.crud.attendance_grid_export import export_monthly_grid_pdf
@@ -3244,7 +3245,7 @@ def download_monthly_detailed_grid_pdf(
     employee_id: Optional[str] = Query(None, description="Filter by employee ID"),
     status: Optional[str] = Query(None, description="Filter by status (Present/Absent/Leave/WFH)"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
 ):
     from app.crud.attendance_grid_export import export_monthly_detailed_pdf
@@ -3277,7 +3278,7 @@ def download_monthly_grid_csv(
     employee_id: Optional[str] = Query(None, description="Filter by employee ID"),
     status: Optional[str] = Query(None, description="Filter by status (Present/Absent/Leave/WFH)"),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles(RoleEnum.ADMIN)),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
 ):
     from app.crud.attendance_grid_export import export_monthly_grid_csv
