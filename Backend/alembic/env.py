@@ -38,7 +38,7 @@ from app.db.models.wfh_request import WFHRequest
 from app.db.models.expense import Expense
 from app.db.models.expense_document import ExpenseDocument
 from app.db.models.vendor import Vendor
-
+from app.db.models.task_attachment import TaskAttachment
 from app.db.models.call_reliability import (
     LiveKitWebhookEvent,
     CallCleanupJob,

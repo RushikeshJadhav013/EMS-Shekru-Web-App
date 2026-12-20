@@ -41,6 +41,8 @@ from app.db.models import (  # noqa: F401
     expense,
     vendor,
     expense_document,
+    task_comment,
+    task_attachment,
 )
 from app.db.models import call_reliability
 from app.db.models.vendor import Vendor
@@ -77,6 +79,7 @@ from app.routes import (
     project_routes,
     meeting_routes,
     project_meeting_routes,
+    task_attachment_routes,
 )
 from app.db.models.super_admin import SuperAdmin
 from app.core.config import settings
@@ -418,6 +421,7 @@ tenant_router.include_router(expense_document_routes.router)
 tenant_router.include_router(leave_calendar_routes.router)
 tenant_router.include_router(task_routes.router)
 tenant_router.include_router(task_comment_routes.router)
+tenant_router.include_router(task_attachment_routes.router)
 tenant_router.include_router(dashboard_routes.router)
 tenant_router.include_router(hiring_routes.router)
 tenant_router.include_router(interview_routes.router)

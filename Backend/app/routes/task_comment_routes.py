@@ -11,6 +11,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, aliased
+from sqlalchemy import or_
 from typing import List, Optional
 from datetime import datetime
 from pathlib import Path
@@ -18,10 +19,14 @@ from pydantic import BaseModel
 import uuid
 
 from app.db.database import get_db
-from app.db.models.task import Task
+from app.db.models.task import Task, TaskHistory
 from app.db.models.task_comment import TaskComment
 from app.db.models.user import User
+from app.db.models.project_member import ProjectMember
+from app.enums import RoleEnum
 from app.dependencies import get_current_user, get_tenant_scope
+from app.utils.department_utils import department_tokens_lower
+from app.utils.team_lead_scope import team_lead_can_view_task
 
 
 router = APIRouter(prefix="/tasks", tags=["Task Comments"])
@@ -44,8 +49,8 @@ ALLOWED_CONTENT_TYPES = {
     "image/webp",
 }
 
-MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB per image
-CHUNK_SIZE = 1024 * 1024  # 1 MB
+MAX_FILE_SIZE = 5 * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024
 
 
 # ---------------------------------------------------------
@@ -95,27 +100,145 @@ def _task_in_scope_query(db: Session, scope: dict):
                 Task.assigned_to == assignee.user_id
             )
             .filter(
-                creator.branch_id == int(branch_id),
-                assignee.branch_id == int(branch_id)
+                or_(
+                    creator.branch_id == int(branch_id),
+                    assignee.branch_id == int(branch_id),
+                )
             )
         )
 
     return query
 
 
-def _check_task_access(task: Task, user_id: int):
-    has_access = (
+def _check_task_access(
+    db: Session,
+    task: Task,
+    current_user: User,
+    scope: dict,
+):
+    user_id = current_user.user_id
+    role = current_user.role
+
+    # 1. ADMIN access
+    # Company and branch scope is validated by get_tenant_scope.
+    if role == RoleEnum.ADMIN:
+        return
+
+    # 2. Direct task participants
+    if (
         task.assigned_by == user_id
         or task.assigned_to == user_id
         or task.last_passed_by == user_id
         or task.last_passed_to == user_id
+    ):
+        return
+
+    # 3. Previous task participants
+    participated = (
+        db.query(TaskHistory)
+        .filter(
+            TaskHistory.task_id == task.task_id,
+            TaskHistory.user_id == user_id,
+        )
+        .first()
     )
 
-    if not has_access:
+    if participated:
+        return
+
+    # 4. HR visibility
+    if role == RoleEnum.HR:
+        creator = task.assigned_by_user
+        assignee = task.assigned_to_user
+
+        restricted = (
+            creator is not None
+            and assignee is not None
+            and creator.role == RoleEnum.ADMIN
+            and assignee.role == RoleEnum.HR
+            and task.assigned_to != user_id
+        )
+
+        if restricted:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You don't have access to this task",
+            )
+
+        return
+
+    # 5. MANAGER visibility
+    if role == RoleEnum.MANAGER:
+        manager_tokens = set(
+            department_tokens_lower(
+                getattr(current_user, "department", None)
+            )
+        )
+
+        if not manager_tokens:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You don't have access to this task",
+            )
+
+        for participant in (
+            task.assigned_by_user,
+            task.assigned_to_user,
+        ):
+            if participant and participant.department:
+                participant_tokens = set(
+                    department_tokens_lower(participant.department)
+                )
+
+                if manager_tokens.intersection(participant_tokens):
+                    return
+
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="You don't have access to this task"
+            detail="You don't have access to this task",
         )
+
+    # 6. TEAM_LEAD visibility
+    if role == RoleEnum.TEAM_LEAD:
+
+        if task.project_id is not None:
+            membership = (
+                db.query(ProjectMember)
+                .filter(
+                    ProjectMember.project_id == task.project_id,
+                    ProjectMember.user_id == user_id,
+                    ProjectMember.is_active.is_(True),
+                )
+                .first()
+            )
+
+            if not membership:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You are not a member of this project",
+                )
+
+        allowed = team_lead_can_view_task(
+            db,
+            current_user,
+            task,
+            company_id=int(scope["company_id"]),
+            branch_id=scope.get("branch_id"),
+        )
+
+        if allowed:
+            return
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only access tasks for employees in your project team",
+        )
+
+    # 7. EMPLOYEE and other roles
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You don't have access to this task",
+    )
 
 
 def _get_task_or_404(db: Session, task_id: int, scope: dict):
@@ -182,8 +305,11 @@ async def _save_uploaded_image(
             detail="Only JPG, JPEG, PNG and WEBP images are allowed"
         )
 
-    # Separate folder for every company and task
-    task_folder = UPLOAD_DIR / str(company_id) / str(task_id)
+    task_folder = (
+        UPLOAD_DIR
+        / str(company_id)
+        / str(task_id)
+    )
     task_folder.mkdir(parents=True, exist_ok=True)
 
     unique_filename = f"{uuid.uuid4().hex}{extension}"
@@ -236,7 +362,6 @@ async def _save_uploaded_image(
     except Exception:
         if file_path.exists():
             file_path.unlink()
-
         raise
 
     finally:
@@ -247,7 +372,6 @@ def _get_attachment_path(comment: TaskComment, task: Task):
     if not comment.file_url:
         return None
 
-    # Support existing legacy static attachments
     if comment.file_url.startswith("/static/task_comments/"):
         filename = Path(comment.file_url).name
 
@@ -256,7 +380,6 @@ def _get_attachment_path(comment: TaskComment, task: Task):
 
         return LEGACY_UPLOAD_DIR / filename
 
-    # New private storage
     filename = Path(comment.file_url).name
 
     if not filename:
@@ -322,7 +445,7 @@ def get_task_comments(
 ):
     task = _get_task_or_404(db, task_id, scope)
 
-    _check_task_access(task, current_user.user_id)
+    _check_task_access(db, task, current_user, scope)
 
     comments = (
         db.query(TaskComment)
@@ -368,9 +491,8 @@ async def create_task_comment(
 ):
     task = _get_task_or_404(db, task_id, scope)
 
-    _check_task_access(task, current_user.user_id)
+    _check_task_access(db, task, current_user, scope)
 
-    # Support both old single-file field and new multiple-file field
     uploaded_files = list(files or [])
 
     if file:
@@ -388,7 +510,6 @@ async def create_task_comment(
     created_comments = []
 
     try:
-        # Save all images first
         for upload in uploaded_files:
             saved = await _save_uploaded_image(
                 upload=upload,
@@ -399,7 +520,6 @@ async def create_task_comment(
 
             saved_files.append(saved)
 
-        # Text-only comment
         if not saved_files:
             new_comment = TaskComment(
                 task_id=task_id,
@@ -411,8 +531,6 @@ async def create_task_comment(
             created_comments.append(new_comment)
 
         else:
-            # One database record per image.
-            # Attach the text comment to the first image record.
             for index, saved in enumerate(saved_files):
                 new_comment = TaskComment(
                     task_id=task_id,
@@ -465,7 +583,7 @@ def get_task_comment_file(
 ):
     task = _get_task_or_404(db, task_id, scope)
 
-    _check_task_access(task, current_user.user_id)
+    _check_task_access(db, task, current_user, scope)
 
     attachment = (
         db.query(TaskComment)
@@ -498,7 +616,6 @@ def get_task_comment_file(
     )
 
 
-
 # ---------------------------------------------------------
 # UPDATE COMMENT AND REPLACE IMAGE
 # ---------------------------------------------------------
@@ -519,7 +636,7 @@ async def update_task_comment(
 ):
     task = _get_task_or_404(db, task_id, scope)
 
-    _check_task_access(task, current_user.user_id)
+    _check_task_access(db, task, current_user, scope)
 
     attachment = (
         db.query(TaskComment)
@@ -536,7 +653,6 @@ async def update_task_comment(
             detail="Comment not found"
         )
 
-    # Only the original author can edit
     if attachment.user_id != current_user.user_id:
         raise HTTPException(
             status_code=403,
@@ -553,7 +669,6 @@ async def update_task_comment(
     old_file_path = None
 
     try:
-        # Save replacement image first
         if file is not None:
             new_file = await _save_uploaded_image(
                 upload=file,
@@ -572,7 +687,6 @@ async def update_task_comment(
             attachment.file_type = new_file["file_type"]
             attachment.file_size = new_file["file_size"]
 
-        # Update comment only when field is provided
         if comment is not None:
             attachment.comment = comment.strip() or None
 
@@ -587,7 +701,6 @@ async def update_task_comment(
 
         raise
 
-    # Delete old image only after successful DB update
     if (
         new_file
         and old_file_path
@@ -623,7 +736,7 @@ def delete_task_comment(
 ):
     task = _get_task_or_404(db, task_id, scope)
 
-    _check_task_access(task, current_user.user_id)
+    _check_task_access(db, task, current_user, scope)
 
     attachment = (
         db.query(TaskComment)
@@ -640,7 +753,6 @@ def delete_task_comment(
             detail="Comment not found"
         )
 
-    # Preserve existing author-only delete permission
     if attachment.user_id != current_user.user_id:
         raise HTTPException(
             status_code=403,
@@ -652,12 +764,10 @@ def delete_task_comment(
     db.delete(attachment)
     db.commit()
 
-    # Remove physical file after successful DB commit
     if file_path and file_path.is_file():
         try:
             file_path.unlink()
         except OSError:
-            # DB record is deleted; file cleanup can be retried separately
             pass
 
     return None
