@@ -1,12 +1,36 @@
 from pydantic import BaseModel, EmailStr, constr, validator, field_validator, model_validator, Field
 from typing import Optional, Literal, List
-from datetime import datetime
+from datetime import date, datetime
 import re
 from app.enums import RoleEnum, GenderEnum
-import re
+from app.utils.timezone import IST, today_ist
 
 
 EMPLOYMENT_DATE_ORDER_MESSAGE = "Resignation date cannot be before joining date"
+RESIGNATION_FUTURE_DATE_MESSAGE = "Resignation date cannot be in the future"
+
+
+def _to_ist_date(value: datetime | date) -> date:
+    """Extract calendar date in IST for both naive and tz-aware datetimes."""
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(IST).date()
+        return value.date()
+    return value
+
+
+def validate_resignation_date_bounds(
+    resignation_date: Optional[datetime],
+    reference_date: Optional[date] = None,
+) -> None:
+    """Ensure resignation date is within [1900-01-01, today_ist()]."""
+    if resignation_date is None:
+        return
+    resign_day = _to_ist_date(resignation_date)
+    if resign_day < date(1900, 1, 1):
+        raise ValueError("Resignation date cannot be before 1900")
+    if resign_day > (reference_date or today_ist()):
+        raise ValueError(RESIGNATION_FUTURE_DATE_MESSAGE)
 
 
 def validate_employment_dates(
@@ -221,11 +245,8 @@ class UserBase(BaseModel):
     @field_validator('resignation_date')
     @classmethod
     def validate_resignation_date(cls, v: Optional[datetime]) -> Optional[datetime]:
-        """Validate resignation date is not in the future beyond reasonable limits"""
-        if v is None:
-            return v
-        if v < datetime(1900, 1, 1):
-            raise ValueError('Resignation date cannot be before 1900')
+        """Validate resignation date is not before 1900 and not in the future."""
+        validate_resignation_date_bounds(v)
         return v
 
     @model_validator(mode='after')
