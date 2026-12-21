@@ -4,12 +4,12 @@ from typing import Optional, Literal
 from pydantic import BaseModel, Field, constr, field_validator, model_validator
 
 ProjectStatusLiteral = Literal["planned", "in_progress", "completed", "archived", "cancelled"]
-MIN_PROJECT_DATE = date(2000, 1, 1)
+MIN_PROJECT_DATE = date(1900, 1, 1)
 MAX_PROJECT_DATE = date(2100, 12, 31)
 
 
 def validate_project_date_bounds(value: Optional[date], field_label: str) -> Optional[date]:
-    """Ensure project dates stay within calendar years 2000-2100."""
+    """Ensure project dates stay within calendar years 1900-2100."""
     if value is None:
         return None
     if value < MIN_PROJECT_DATE or value > MAX_PROJECT_DATE:
