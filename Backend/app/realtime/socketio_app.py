@@ -24,24 +24,8 @@ def _user_room(user_id: int) -> str:
     return f"user:{user_id}"
 
 
-# ---------------- SOCKET.IO CORS ----------------
-
-SOCKET_ALLOWED_ORIGINS = [
-    "https://testing.staffly.space",
-    "https://api-testing.staffly.space",
-    "https://stafflysuperadmin.netlify.app",
-]
-
-if not settings.is_production:
-    SOCKET_ALLOWED_ORIGINS.extend([
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ])
-
+# FastAPI's CORSMiddleware in app/main.py already sets CORS headers for /socket.io.
+# Passing cors_allowed_origins=[] disables python-socketio's duplicate CORS headers.
 
 # ---------------- AUTHENTICATION ----------------
 
@@ -124,7 +108,9 @@ def _is_chat_member(user_id: int, chat_type: str, chat_id: str) -> bool:
 
 sio = socketio.AsyncServer(
     async_mode="asgi",
-    cors_allowed_origins=SOCKET_ALLOWED_ORIGINS,
+    cors_allowed_origins=[],
+    ping_interval=25,
+    ping_timeout=60,
     logger=False,
     engineio_logger=False,
 )
