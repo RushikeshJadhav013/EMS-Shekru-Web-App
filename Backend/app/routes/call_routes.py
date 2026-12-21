@@ -28,6 +28,46 @@ router = APIRouter(prefix="/calls", tags=["Calls"])
 
 TERMINAL_CALL_STATUSES = ("ended", "rejected", "missed")
 ACTIVE_CALL_STATUSES = ("ringing", "active")
+RINGING_TIMEOUT_SECONDS = 90
+
+_ringing_timeout_tasks: dict[int, asyncio.Task] = {}
+
+
+def _schedule_ringing_timeout(
+    call_id: int,
+    timeout_seconds: int = RINGING_TIMEOUT_SECONDS,
+) -> asyncio.Task:
+    cancel_ringing_timeout(call_id)
+    task = asyncio.create_task(
+        _mark_call_missed_after_timeout(call_id, timeout_seconds)
+    )
+    _ringing_timeout_tasks[call_id] = task
+    return task
+
+
+def cancel_ringing_timeout(call_id: int) -> None:
+    task = _ringing_timeout_tasks.pop(call_id, None)
+    if task is not None and not task.done():
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        if task is not current_task:
+            task.cancel()
+
+
+def _has_pending_invited_invitees(db: Session, call: Call) -> bool:
+    db.flush()
+    return (
+        db.query(CallParticipant.id)
+        .filter(
+            CallParticipant.call_id == call.call_id,
+            CallParticipant.user_id != call.initiated_by,
+            CallParticipant.status == "invited",
+        )
+        .first()
+        is not None
+    )
 
 
 # ============================================================
@@ -229,6 +269,7 @@ def _finalize_if_no_invitees(
     call: Call,
     final_status: str,
 ):
+    db.flush()
     remaining_invitees = (
         db.query(CallParticipant)
         .filter(
@@ -280,148 +321,167 @@ def _finalize_if_no_invitees(
 
 async def _mark_call_missed_after_timeout(
     call_id: int,
-    timeout_seconds: int = 90,
+    timeout_seconds: int = RINGING_TIMEOUT_SECONDS,
 ):
-    if timeout_seconds > 0:
-        await asyncio.sleep(timeout_seconds)
-
-    db = SessionLocal()
-
-    room_name = None
-    call_ended = False
-    missed_user_ids = []
-    participant_ids = []
-    initiator_id = None
-    final_status = None
+    current_task = None
+    try:
+        current_task = asyncio.current_task()
+    except RuntimeError:
+        pass
 
     try:
-        call = (
-            db.query(Call)
-            .filter(Call.call_id == call_id)
-            .with_for_update()
-            .first()
-        )
+        if timeout_seconds > 0:
+            await asyncio.sleep(timeout_seconds)
 
-        if not call or call.status not in ACTIVE_CALL_STATUSES:
-            return
+        db = SessionLocal()
 
-        current_time = now_ist()
+        room_name = None
+        call_ended = False
+        missed_user_ids = []
+        participant_ids = []
+        initiator_id = None
+        final_status = None
 
-        pending_participants = (
-            db.query(CallParticipant)
-            .filter(
-                CallParticipant.call_id == call_id,
-                CallParticipant.user_id != call.initiated_by,
-                CallParticipant.status.in_(["invited", "accepted"]),
+        try:
+            call = (
+                db.query(Call)
+                .filter(Call.call_id == call_id)
+                .with_for_update()
+                .first()
             )
-            .with_for_update()
-            .all()
-        )
 
-        for participant in pending_participants:
-            participant.status = "missed"
-            participant.left_at = current_time
-            missed_user_ids.append(participant.user_id)
+            if not call or call.status not in ACTIVE_CALL_STATUSES:
+                return
 
-        joined_count = (
-            db.query(CallParticipant)
-            .filter(
-                CallParticipant.call_id == call_id,
-                CallParticipant.status == "joined",
-            )
-            .count()
-        )
+            current_time = now_ist()
 
-        if joined_count == 0:
-            remaining_invitees = (
+            # Only unanswered "invited" invitees time out as missed; never mark
+            # participants who already accepted or joined as missed.
+            pending_participants = (
                 db.query(CallParticipant)
                 .filter(
                     CallParticipant.call_id == call_id,
                     CallParticipant.user_id != call.initiated_by,
-                    CallParticipant.status.in_(
-                        ["invited", "accepted", "joined"]
-                    ),
+                    CallParticipant.status == "invited",
+                )
+                .with_for_update()
+                .all()
+            )
+
+            if not pending_participants:
+                return
+
+            for participant in pending_participants:
+                participant.status = "missed"
+                participant.left_at = current_time
+                missed_user_ids.append(participant.user_id)
+
+            db.flush()
+
+            joined_count = (
+                db.query(CallParticipant)
+                .filter(
+                    CallParticipant.call_id == call_id,
+                    CallParticipant.status == "joined",
                 )
                 .count()
             )
 
-            if remaining_invitees == 0:
-                final_status = (
-                    "ended" if call.started_at is not None else "missed"
-                )
-
-                call.status = final_status
-                call.ended_at = call.ended_at or current_time
-                call_ended = True
-                room_name = call.room_name
-
-                initiator = (
+            if joined_count == 0:
+                remaining_invitees = (
                     db.query(CallParticipant)
                     .filter(
                         CallParticipant.call_id == call_id,
-                        CallParticipant.user_id == call.initiated_by,
+                        CallParticipant.user_id != call.initiated_by,
+                        CallParticipant.status.in_(
+                            ["invited", "accepted", "joined"]
+                        ),
                     )
-                    .with_for_update()
-                    .first()
+                    .count()
                 )
 
-                if initiator:
-                    if (
-                        final_status == "missed"
-                        and initiator.status in ("invited", "accepted")
-                    ):
-                        initiator.status = "missed"
-                        initiator.left_at = current_time
-                    elif (
-                        final_status == "ended"
-                        and initiator.status == "joined"
-                    ):
-                        initiator.status = "left"
-                        initiator.left_at = current_time
+                if remaining_invitees == 0:
+                    final_status = (
+                        "ended" if call.started_at is not None else "missed"
+                    )
 
-        db.commit()
+                    call.status = final_status
+                    call.ended_at = call.ended_at or current_time
+                    call_ended = True
+                    room_name = call.room_name
 
-        initiator_id = call.initiated_by
-        participant_ids = _get_call_participant_ids(db, call_id)
+                    initiator = (
+                        db.query(CallParticipant)
+                        .filter(
+                            CallParticipant.call_id == call_id,
+                            CallParticipant.user_id == call.initiated_by,
+                        )
+                        .with_for_update()
+                        .first()
+                    )
 
-    except Exception as exc:
-        db.rollback()
-        print("Automatic missed-call processing failed:", repr(exc))
+                    if initiator:
+                        if (
+                            final_status == "missed"
+                            and initiator.status in ("invited", "accepted")
+                        ):
+                            initiator.status = "missed"
+                            initiator.left_at = current_time
+                        elif (
+                            final_status == "ended"
+                            and initiator.status == "joined"
+                        ):
+                            initiator.status = "left"
+                            initiator.left_at = current_time
+
+            db.commit()
+
+            initiator_id = call.initiated_by
+            participant_ids = _get_call_participant_ids(db, call_id)
+
+        except Exception as exc:
+            db.rollback()
+            print("Automatic missed-call processing failed:", repr(exc))
+            return
+
+        finally:
+            db.close()
+
+        for user_id in set(missed_user_ids):
+            await _safe_emit(
+                user_id,
+                "call:missed",
+                {"call_id": call_id, "status": "missed"},
+            )
+
+        if initiator_id and missed_user_ids and initiator_id not in missed_user_ids:
+            await _safe_emit(
+                initiator_id,
+                "call:missed",
+                {
+                    "call_id": call_id,
+                    "missed_user_ids": missed_user_ids,
+                    "status": final_status or "active",
+                },
+            )
+
+        if call_ended:
+            if room_name:
+                await _delete_livekit_room(room_name)
+
+            await _notify_all_participants(
+                participant_ids,
+                "call:ended",
+                {
+                    "call_id": call_id,
+                    "status": final_status,
+                },
+            )
+    except asyncio.CancelledError:
         return
-
     finally:
-        db.close()
-
-    for user_id in set(missed_user_ids):
-        await _safe_emit(
-            user_id,
-            "call:missed",
-            {"call_id": call_id, "status": "missed"},
-        )
-
-    if initiator_id and missed_user_ids and initiator_id not in missed_user_ids:
-        await _safe_emit(
-            initiator_id,
-            "call:missed",
-            {
-                "call_id": call_id,
-                "missed_user_ids": missed_user_ids,
-                "status": final_status or "active",
-            },
-        )
-
-    if call_ended:
-        if room_name:
-            await _delete_livekit_room(room_name)
-
-        await _notify_all_participants(
-            participant_ids,
-            "call:ended",
-            {
-                "call_id": call_id,
-                "status": final_status,
-            },
-        )
+        if current_task is not None and _ringing_timeout_tasks.get(call_id) is current_task:
+            _ringing_timeout_tasks.pop(call_id, None)
 
 
 # ============================================================
@@ -433,7 +493,7 @@ async def call_timeout_recovery_loop():
         db = SessionLocal()
 
         try:
-            cutoff_time = now_ist() - timedelta(seconds=90)
+            cutoff_time = now_ist() - timedelta(seconds=RINGING_TIMEOUT_SECONDS)
 
             expired_call_ids = [
                 row[0]
@@ -442,6 +502,12 @@ async def call_timeout_recovery_loop():
                     .filter(
                         Call.status.in_(ACTIVE_CALL_STATUSES),
                         Call.created_at <= cutoff_time,
+                        Call.call_id.in_(
+                            db.query(CallParticipant.call_id).filter(
+                                CallParticipant.user_id != Call.initiated_by,
+                                CallParticipant.status == "invited",
+                            )
+                        ),
                     )
                     .all()
                 )
@@ -663,9 +729,7 @@ async def start_call(
         except Exception as exc:
             print("Incoming call notification failed:", repr(exc))
 
-    asyncio.create_task(
-       _mark_call_missed_after_timeout(call_id, 90)
-    )
+    _schedule_ringing_timeout(call_id, RINGING_TIMEOUT_SECONDS)
 
     return CallTokenResponse(
         call_id=call_id,
@@ -705,7 +769,11 @@ async def accept_call(
     _assert_chat_membership(db, call.chat_id, int(current_user.user_id))
 
     participant.status = "accepted"
+    has_other_invited = _has_pending_invited_invitees(db, call)
     db.commit()
+
+    if not has_other_invited:
+        cancel_ringing_timeout(call.call_id)
 
     await _safe_emit(
         call.initiated_by,
@@ -758,12 +826,16 @@ async def reject_call(
     call_ended = _finalize_if_no_invitees(
         db, call, final_status="rejected"
     )
+    has_other_invited = _has_pending_invited_invitees(db, call)
 
     room_name = call.room_name
     call_status = call.status
     participant_ids = _get_call_participant_ids(db, call_id)
 
     db.commit()
+
+    if call_ended or not has_other_invited:
+        cancel_ringing_timeout(call_id)
 
     await _notify_all_participants(
         participant_ids,
@@ -776,6 +848,7 @@ async def reject_call(
     )
 
     if call_ended:
+        cancel_ringing_timeout(call_id)
         await _delete_livekit_room(room_name)
         await _notify_all_participants(
             participant_ids,
@@ -885,6 +958,7 @@ async def leave_call(
 
     participant.status = "left"
     participant.left_at = current_time
+    db.flush()
 
     remaining_joined = (
         db.query(CallParticipant)
@@ -931,6 +1005,7 @@ async def leave_call(
     db.commit()
 
     if call_ended:
+        cancel_ringing_timeout(call_id)
         await _delete_livekit_room(room_name)
     else:
         await _remove_livekit_participant(
@@ -1017,6 +1092,7 @@ async def end_call(
     room_name = call.room_name
     db.commit()
 
+    cancel_ringing_timeout(call_id)
     await _delete_livekit_room(room_name)
 
     await _notify_all_participants(
@@ -1070,12 +1146,16 @@ async def mark_missed_call(
     call_ended = _finalize_if_no_invitees(
         db, call, final_status="missed"
     )
+    has_other_invited = _has_pending_invited_invitees(db, call)
 
     room_name = call.room_name
     call_status = call.status
     participant_ids = _get_call_participant_ids(db, call_id)
 
     db.commit()
+
+    if call_ended or not has_other_invited:
+        cancel_ringing_timeout(call_id)
 
     await _notify_all_participants(
         participant_ids,
@@ -1088,6 +1168,7 @@ async def mark_missed_call(
     )
 
     if call_ended:
+        cancel_ringing_timeout(call_id)
         await _delete_livekit_room(room_name)
         await _notify_all_participants(
             participant_ids,
