@@ -20,7 +20,7 @@ from app.schemas.project_schema import (
     ProjectNotificationOut,
 )
 from app.schemas.project_member_schema import ProjectMemberAdd, ProjectMemberOut, ProjectMembersBulkAdd
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, today_ist
 from app.utils.department_utils import department_tokens_lower
 from app.utils.team_lead_scope import team_lead_can_add_employee_to_project
 from app.utils.tenant_scope import user_in_tenant_scope_clauses
@@ -85,7 +85,7 @@ def _validate_project_dates(start_date: Optional[date], end_date: Optional[date]
     - end_date: cannot be in the past.
     - If both provided, end_date cannot be before start_date.
     """
-    today = date.today()
+    today = today_ist()
 
     if end_date is not None and end_date < today:
         raise HTTPException(
