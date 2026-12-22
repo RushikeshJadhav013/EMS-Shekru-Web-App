@@ -8,6 +8,7 @@ Uses AsyncServer with async_mode='asgi'.
 
 import socketio
 from jose import jwt, JWTError
+from sqlalchemy import func
 
 from app.core.config import settings
 from app.db.database import SessionLocal
@@ -47,8 +48,10 @@ def _parse_socket_token(token: str):
     if not email:
         raise JWTError("Missing sub in token")
 
+    normalized_email = str(email).strip().lower()
+
     with SessionLocal() as db:
-        user = db.query(User).filter(User.email == email).first()
+        user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
 
         if (
             not user
@@ -106,8 +109,15 @@ def _is_chat_member(user_id: int, chat_type: str, chat_id: str) -> bool:
 
 # ---------------- SOCKET.IO SERVER ----------------
 
+_client_manager = (
+    socketio.AsyncRedisManager(settings.REDIS_URL)
+    if getattr(settings, "REDIS_URL", "")
+    else None
+)
+
 sio = socketio.AsyncServer(
     async_mode="asgi",
+    client_manager=_client_manager,
     cors_allowed_origins=[],
     ping_interval=25,
     ping_timeout=60,
