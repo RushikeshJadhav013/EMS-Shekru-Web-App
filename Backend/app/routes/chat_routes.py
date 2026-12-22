@@ -1055,6 +1055,7 @@ async def delete_message(
     return {"msg_id": msg_id, "deleted": True}
 
 
+
 @router.get("/sessions", response_model=List[ChatSessionSchema])
 def list_user_chat_sessions(
     current: User = Depends(get_current_user),
@@ -1062,12 +1063,13 @@ def list_user_chat_sessions(
     scope: dict = Depends(get_tenant_scope),
 ):
     _assert_current_in_scope(db, current=current, scope=scope)
+
     sessions = (
         db.query(ChatSession)
         .join(ChatMember, ChatMember.chat_id == ChatSession.chat_id)
         .filter(
             ChatMember.user_id == current.user_id,
-            ChatSession.is_deleted == False,  # noqa: E712
+            ChatSession.is_deleted == False,
         )
         .filter(*_chat_session_scope_filters(scope))
         .order_by(
@@ -1076,7 +1078,42 @@ def list_user_chat_sessions(
         )
         .all()
     )
-    return sessions
+
+    response = []
+
+    for session in sessions:
+        member_rows = (
+            db.query(ChatMember, User)
+            .outerjoin(User, User.user_id == ChatMember.user_id)
+            .filter(ChatMember.chat_id == session.chat_id)
+            .all()
+        )
+
+        members = []
+
+        for member, user in member_rows:
+            members.append({
+                "user_id": member.user_id,
+                "role": member.role,
+                "joined_at": member.joined_at,
+                "display_name": user.name if user else None,
+                "profile_photo": (
+                    user.profile_photo if user else None
+                ),
+            })
+
+        response.append({
+            "chat_id": session.chat_id,
+            "chat_type": session.chat_type,
+            "name": session.name,
+            "created_by_id": session.created_by_id,
+            "created_at": session.created_at,
+            "member_count": session.member_count,
+            "last_message_at": session.last_message_at,
+            "members": members,
+        })
+
+    return response
 
 
 @router.get("/notifications", response_model=List[ChatNotificationOut])

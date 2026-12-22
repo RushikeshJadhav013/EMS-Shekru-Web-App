@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     LIVEKIT_API_KEY: str = ""
     LIVEKIT_API_SECRET: str = ""
 
+    LIVEKIT_EMPTY_TIMEOUT: int = 300
+    LIVEKIT_DEPARTURE_TIMEOUT: int = 60
+
     @property
     def use_redis_for_otp(self) -> bool:
         return bool(self.REDIS_URL and self.REDIS_URL.strip())

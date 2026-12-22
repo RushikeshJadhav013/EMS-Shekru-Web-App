@@ -57,14 +57,17 @@ class BulkMembersPayload(BaseModel):
 class TypingStatusPayload(BaseModel):
     is_typing: bool
 
+
 class ChatMemberSchema(BaseModel):
     user_id: int
     role: str
     joined_at: Optional[datetime] = None
+    display_name: Optional[str] = None
+    profile_photo: Optional[str] = None
 
     @field_validator("role", mode="before")
+    @classmethod
     def _coerce_role(cls, v):
-        # Accept enum or plain string; return its string value
         if hasattr(v, "value"):
             return v.value
         return str(v)
@@ -80,7 +83,7 @@ class ChatSessionSchema(BaseModel):
     created_at: Optional[datetime] = None
     member_count: Optional[int] = None
     last_message_at: Optional[datetime] = None
-    members: List[ChatMemberSchema] = []
+    members: List[ChatMemberSchema] = Field(default_factory=list)
 
     class Config:
         from_attributes = True

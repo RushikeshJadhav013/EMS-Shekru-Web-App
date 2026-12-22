@@ -2,11 +2,11 @@
 import uuid
 import asyncio
 from datetime import timedelta
-
+import json
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from livekit import api
-
+import logging
 from app.dependencies import get_current_user, get_tenant_scope
 from app.db.database import get_db, SessionLocal
 from app.db.models.user import User
@@ -23,12 +23,13 @@ from app.services.call_reliability import (
     enqueue_room_cleanup,
     enqueue_participant_cleanup,
 )
-
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/calls", tags=["Calls"])
 
 TERMINAL_CALL_STATUSES = ("ended", "rejected", "missed")
 ACTIVE_CALL_STATUSES = ("ringing", "active")
 
+RINGING_CALL_TIMEOUT = 90
 
 # ============================================================
 # COMMON HELPERS
@@ -178,8 +179,29 @@ def _check_livekit_config():
         )
 
 
-def _create_livekit_token(room_name: str, user_id: int):
+def _create_livekit_token(room_name: str, user: User):
     _check_livekit_config()
+
+    user_id = int(user.user_id)
+
+    display_name = (
+        getattr(user, "name", None) or f"Employee {user_id}"
+    ).strip()
+
+    profile_photo = getattr(user, "profile_photo", None)
+
+    user_role = getattr(user, "role", None)
+    if hasattr(user_role, "value"):
+        user_role = user_role.value
+    elif user_role is not None:
+        user_role = str(user_role)
+
+    metadata = {
+        "user_id": user_id,
+        "display_name": display_name,
+        "profile_photo": profile_photo,
+        "role": user_role,
+    }
 
     token = (
         api.AccessToken(
@@ -187,6 +209,10 @@ def _create_livekit_token(room_name: str, user_id: int):
             settings.LIVEKIT_API_SECRET,
         )
         .with_identity(str(user_id))
+        .with_name(display_name)
+        .with_metadata(
+            json.dumps(metadata, ensure_ascii=False)
+        )
         .with_ttl(timedelta(minutes=60))
         .with_grants(
             api.VideoGrants(
@@ -423,7 +449,6 @@ async def _mark_call_missed_after_timeout(
             },
         )
 
-
 # ============================================================
 # TIMEOUT RECOVERY AFTER SERVER RESTART
 # ============================================================
@@ -433,42 +458,43 @@ async def call_timeout_recovery_loop():
         db = SessionLocal()
 
         try:
-            cutoff_time = now_ist() - timedelta(seconds=90)
+            ringing_cutoff = now_ist() - timedelta(
+                seconds=RINGING_CALL_TIMEOUT
+            )
 
-            expired_call_ids = [
+            stale_ringing_ids = [
                 row[0]
                 for row in (
                     db.query(Call.call_id)
                     .filter(
-                        Call.status.in_(ACTIVE_CALL_STATUSES),
-                        Call.created_at <= cutoff_time,
+                        Call.status == "ringing",
+                        Call.created_at <= ringing_cutoff,
                     )
                     .all()
                 )
             ]
 
-        except Exception as exc:
-            print("Call timeout recovery query failed:", repr(exc))
-            expired_call_ids = []
+        except Exception:
+            logger.exception("Call timeout recovery query failed")
+            stale_ringing_ids = []
 
         finally:
             db.close()
 
-        for call_id in expired_call_ids:
+        for call_id in stale_ringing_ids:
             try:
                 await _mark_call_missed_after_timeout(
                     call_id,
                     timeout_seconds=0,
                 )
-            except Exception as exc:
-                print(
-                    f"Call timeout recovery failed for {call_id}:",
-                    repr(exc),
+            except Exception:
+                logger.exception(
+                    "Ringing call cleanup failed: call_id=%s",
+                    call_id,
                 )
 
         await asyncio.sleep(5)
-
-
+        
 # ============================================================
 # START CALL
 # ============================================================
@@ -617,13 +643,17 @@ async def start_call(
         )
 
         await lkapi.room.create_room(
-            api.CreateRoomRequest(name=room_name)
+            api.CreateRoomRequest(
+                name=room_name,
+                empty_timeout=settings.LIVEKIT_EMPTY_TIMEOUT,
+                departure_timeout=settings.LIVEKIT_DEPARTURE_TIMEOUT,
+            )
         )
         room_created = True
 
         token = _create_livekit_token(
             room_name,
-            int(current_user.user_id),
+            current_user,
         )
 
         db.commit()
@@ -830,7 +860,7 @@ async def join_call(
     # Generate token before changing participant state.
     token = _create_livekit_token(
         call.room_name,
-        int(current_user.user_id),
+        current_user,
     )
 
     if participant.status in ("left", "missed"):
