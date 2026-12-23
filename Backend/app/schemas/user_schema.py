@@ -1,13 +1,11 @@
 from pydantic import BaseModel, EmailStr, constr, validator, field_validator, model_validator, Field
 from typing import Optional, Literal, List
-from datetime import date, datetime
+from datetime import datetime
 import re
 from app.enums import RoleEnum, GenderEnum
-from app.utils.timezone import IST, today_ist
 
 
 EMPLOYMENT_DATE_ORDER_MESSAGE = "Resignation date cannot be before joining date"
-RESIGNATION_FUTURE_DATE_MESSAGE = "Resignation date cannot be in the future"
 ADDRESS_LETTERS_REQUIRED_MESSAGE = (
     "Address cannot contain only numbers. Please enter a valid street, area, or city."
 )
@@ -40,29 +38,6 @@ def validate_address_text(value: Optional[str]) -> Optional[str]:
     if not any(ch.isalpha() for ch in addr):
         raise ValueError(ADDRESS_LETTERS_REQUIRED_MESSAGE)
     return addr
-
-
-def _to_ist_date(value: datetime | date) -> date:
-    """Extract calendar date in IST for both naive and tz-aware datetimes."""
-    if isinstance(value, datetime):
-        if value.tzinfo is not None:
-            return value.astimezone(IST).date()
-        return value.date()
-    return value
-
-
-def validate_resignation_date_bounds(
-    resignation_date: Optional[datetime],
-    reference_date: Optional[date] = None,
-) -> None:
-    """Ensure resignation date is within [1900-01-01, today_ist()]."""
-    if resignation_date is None:
-        return
-    resign_day = _to_ist_date(resignation_date)
-    if resign_day < date(1900, 1, 1):
-        raise ValueError("Resignation date cannot be before 1900")
-    if resign_day > (reference_date or today_ist()):
-        raise ValueError(RESIGNATION_FUTURE_DATE_MESSAGE)
 
 
 def validate_employment_dates(
@@ -179,12 +154,6 @@ class UserBase(BaseModel):
         """Validate alternate phone number format"""
         return _normalize_phone_digits(v, allow_strip_non_digits=True)
 
-    @field_validator('address')
-    @classmethod
-    def validate_address(cls, v: Optional[str]) -> Optional[str]:
-        """Validate address has no emojis and contains letters (not numbers only)."""
-        return validate_address_text(v)
-
     @field_validator('pan_card')
     @classmethod
     def validate_pan_card(cls, v: Optional[str]) -> Optional[str]:
@@ -218,11 +187,6 @@ class UserBase(BaseModel):
             raise ValueError('Invalid Aadhar card format. Expected format: 1234-5678-9012')
         return v
 
-    @validator("address", pre=True, always=False)
-    def validate_admin_address(cls, v: Optional[str]) -> Optional[str]:
-        """Admin address validator: disallow emojis and numbers-only input."""
-        return validate_address_text(v)
-
     @field_validator('email')
     @classmethod
     def validate_email(cls, v: str) -> str:
@@ -238,8 +202,9 @@ class UserBase(BaseModel):
     @field_validator('resignation_date')
     @classmethod
     def validate_resignation_date(cls, v: Optional[datetime]) -> Optional[datetime]:
-        """Validate resignation date is not before 1900 and not in the future."""
-        validate_resignation_date_bounds(v)
+        """Validate resignation date is not before 1900."""
+        if v is not None and v.replace(tzinfo=None) < datetime(1900, 1, 1):
+            raise ValueError('Resignation date cannot be before 1900')
         return v
 
     @model_validator(mode='after')
@@ -265,6 +230,12 @@ class UserCreate(UserBase):
     # Tenant scope is set server-side based on admin assignment (or current_user scope).
     company_id: Optional[int] = Field(None, description="Company ID (set by server)")
     branch_id: Optional[int] = Field(None, description="Branch ID (set by server, optional)")
+
+    @field_validator('address')
+    @classmethod
+    def validate_address(cls, v: Optional[str]) -> Optional[str]:
+        """Validate address has no emojis and contains letters (not numbers only)."""
+        return validate_address_text(v)
 
     @field_validator('employee_id')
     @classmethod

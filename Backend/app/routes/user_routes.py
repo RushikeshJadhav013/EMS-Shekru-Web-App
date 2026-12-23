@@ -16,7 +16,6 @@ from app.schemas.user_schema import (
     EmployeeEmailRequest,
     validate_address_text,
     validate_employment_dates,
-    validate_resignation_date_bounds,
     EMPLOYMENT_DATE_ORDER_MESSAGE,
     user_validation_error_message,
 )
@@ -980,7 +979,6 @@ def update_employee(
     if joining_date is not None:
         employee.joining_date = _parse_optional_form_datetime(joining_date)
     try:
-        validate_resignation_date_bounds(employee.resignation_date)
         validate_employment_dates(employee.joining_date, employee.resignation_date)
     except ValueError as exc:
         raise HTTPException(
