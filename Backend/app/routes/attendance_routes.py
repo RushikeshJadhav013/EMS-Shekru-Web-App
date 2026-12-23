@@ -3187,7 +3187,7 @@ def calculate_working_hours(
 @router.get("/report/monthly-grid")
 def attendance_monthly_grid_report(
     month: int = Query(..., ge=1, le=12),
-    year: int = Query(...),
+    year: str = Query(..., pattern=r"^\d{4}$"),
     department: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
@@ -3197,7 +3197,7 @@ def attendance_monthly_grid_report(
     return build_monthly_attendance_grid(
         db,
         month,
-        year,
+        int(year),
         department,
         current_user=current_user,
         company_id=scope["company_id"],
@@ -3207,12 +3207,16 @@ def attendance_monthly_grid_report(
 @router.get("/report/monthly-grid/download/pdf")
 def download_monthly_grid_pdf(
     month: int = Query(..., ge=1, le=12),
-    year: int = Query(...),
+    year: str = Query(..., pattern=r"^\d{4}$"),
     department: Optional[str] = Query(None, description="Filter by department"),
     employee_id: Optional[str] = Query(None, description="Filter by employee ID"),
-    status: Optional[str] = Query(None, description="Filter by status (Present/Absent/Leave/WFH)"),
+    status: Optional[str] = Query(
+        None,
+        pattern=r"^(Present|Absent|Leave|WFH)$",
+        description="Filter by status (Present/Absent/Leave/WFH)"
+    ),
     db: Session = Depends(get_db),
-   current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
+    current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
 ):
     from app.crud.attendance_grid_export import export_monthly_grid_pdf
@@ -3220,7 +3224,7 @@ def download_monthly_grid_pdf(
     buffer = export_monthly_grid_pdf(
         db,
         month,
-        year,
+        int(year),
         department=department,
         employee_id=employee_id,
         status=status,
@@ -3240,10 +3244,14 @@ def download_monthly_grid_pdf(
 @router.get("/report/monthly-detailed-grid/download/pdf")
 def download_monthly_detailed_grid_pdf(
     month: int = Query(..., ge=1, le=12),
-    year: int = Query(...),
+    year: str = Query(..., pattern=r"^\d{4}$"),
     department: Optional[str] = Query(None, description="Filter by department"),
     employee_id: Optional[str] = Query(None, description="Filter by employee ID"),
-    status: Optional[str] = Query(None, description="Filter by status (Present/Absent/Leave/WFH)"),
+    status: Optional[str] = Query(
+        None,
+        pattern=r"^(Present|Absent|Leave|WFH)$",
+        description="Filter by status (Present/Absent/Leave/WFH)"
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
@@ -3253,7 +3261,7 @@ def download_monthly_detailed_grid_pdf(
     buffer = export_monthly_detailed_pdf(
         db,
         month,
-        year,
+        int(year),
         department=department,
         employee_id=employee_id,
         status=status,
@@ -3273,10 +3281,14 @@ def download_monthly_detailed_grid_pdf(
 @router.get("/report/monthly-grid/download/csv")
 def download_monthly_grid_csv(
     month: int = Query(..., ge=1, le=12),
-    year: int = Query(...),
+    year: str = Query(..., pattern=r"^\d{4}$"),
     department: Optional[str] = Query(None, description="Filter by department"),
     employee_id: Optional[str] = Query(None, description="Filter by employee ID"),
-    status: Optional[str] = Query(None, description="Filter by status (Present/Absent/Leave/WFH)"),
+    status: Optional[str] = Query(
+        None,
+        pattern=r"^(Present|Absent|Leave|WFH)$",
+        description="Filter by status (Present/Absent/Leave/WFH)"
+    ),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
     scope: dict = Depends(get_tenant_scope),
@@ -3286,7 +3298,7 @@ def download_monthly_grid_csv(
     output = export_monthly_grid_csv(
         db,
         month,
-        year,
+        int(year),
         department=department,
         employee_id=employee_id,
         status=status,
