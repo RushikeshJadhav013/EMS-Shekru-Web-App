@@ -8,6 +8,7 @@ Uses AsyncServer with async_mode='asgi'.
 
 import socketio
 from jose import jwt, JWTError
+from sqlalchemy import func
 
 from app.core.config import settings
 from app.db.database import SessionLocal
@@ -24,24 +25,8 @@ def _user_room(user_id: int) -> str:
     return f"user:{user_id}"
 
 
-# ---------------- SOCKET.IO CORS ----------------
-
-SOCKET_ALLOWED_ORIGINS = [
-    "https://testing.staffly.space",
-    "https://api-testing.staffly.space",
-    "https://stafflysuperadmin.netlify.app",
-]
-
-if not settings.is_production:
-    SOCKET_ALLOWED_ORIGINS.extend([
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ])
-
+# FastAPI's CORSMiddleware in app/main.py already sets CORS headers for /socket.io.
+# Passing cors_allowed_origins=[] disables python-socketio's duplicate CORS headers.
 
 # ---------------- AUTHENTICATION ----------------
 
@@ -63,8 +48,10 @@ def _parse_socket_token(token: str):
     if not email:
         raise JWTError("Missing sub in token")
 
+    normalized_email = str(email).strip().lower()
+
     with SessionLocal() as db:
-        user = db.query(User).filter(User.email == email).first()
+        user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
 
         if (
             not user
@@ -122,9 +109,18 @@ def _is_chat_member(user_id: int, chat_type: str, chat_id: str) -> bool:
 
 # ---------------- SOCKET.IO SERVER ----------------
 
+_client_manager = (
+    socketio.AsyncRedisManager(settings.REDIS_URL)
+    if getattr(settings, "REDIS_URL", "")
+    else None
+)
+
 sio = socketio.AsyncServer(
     async_mode="asgi",
-    cors_allowed_origins=SOCKET_ALLOWED_ORIGINS,
+    client_manager=_client_manager,
+    cors_allowed_origins=[],
+    ping_interval=25,
+    ping_timeout=60,
     logger=False,
     engineio_logger=False,
 )

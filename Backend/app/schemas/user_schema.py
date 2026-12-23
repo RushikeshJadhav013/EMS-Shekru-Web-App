@@ -1,12 +1,68 @@
 from pydantic import BaseModel, EmailStr, constr, validator, field_validator, model_validator, Field
 from typing import Optional, Literal, List
-from datetime import datetime
+from datetime import date, datetime
 import re
 from app.enums import RoleEnum, GenderEnum
-import re
+from app.utils.timezone import IST, today_ist
 
 
 EMPLOYMENT_DATE_ORDER_MESSAGE = "Resignation date cannot be before joining date"
+RESIGNATION_FUTURE_DATE_MESSAGE = "Resignation date cannot be in the future"
+ADDRESS_LETTERS_REQUIRED_MESSAGE = (
+    "Address cannot contain only numbers. Please enter a valid street, area, or city."
+)
+
+_ADDRESS_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001F5FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA70-\U0001FAFF"
+    "\u2600-\u26FF\u2700-\u27BF"
+    "]",
+    flags=re.UNICODE,
+)
+
+
+def validate_address_text(value: Optional[str]) -> Optional[str]:
+    """Ensure address has no emojis and is not numbers/punctuation only."""
+    if value is None:
+        return None
+    addr = value.strip()
+    if not addr:
+        return addr
+    if _ADDRESS_EMOJI_PATTERN.search(addr):
+        raise ValueError("Address must not contain emojis")
+    if not any(ch.isalpha() for ch in addr):
+        raise ValueError(ADDRESS_LETTERS_REQUIRED_MESSAGE)
+    return addr
+
+
+def _to_ist_date(value: datetime | date) -> date:
+    """Extract calendar date in IST for both naive and tz-aware datetimes."""
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(IST).date()
+        return value.date()
+    return value
+
+
+def validate_resignation_date_bounds(
+    resignation_date: Optional[datetime],
+    reference_date: Optional[date] = None,
+) -> None:
+    """Ensure resignation date is within [1900-01-01, today_ist()]."""
+    if resignation_date is None:
+        return
+    resign_day = _to_ist_date(resignation_date)
+    if resign_day < date(1900, 1, 1):
+        raise ValueError("Resignation date cannot be before 1900")
+    if resign_day > (reference_date or today_ist()):
+        raise ValueError(RESIGNATION_FUTURE_DATE_MESSAGE)
 
 
 def validate_employment_dates(
@@ -126,28 +182,8 @@ class UserBase(BaseModel):
     @field_validator('address')
     @classmethod
     def validate_address(cls, v: Optional[str]) -> Optional[str]:
-        """Validate address does not contain emojis"""
-        if v is None:
-            return v
-        addr = v.strip()
-        # Emoji detection: common emoji Unicode ranges
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+        """Validate address has no emojis and contains letters (not numbers only)."""
+        return validate_address_text(v)
 
     @field_validator('pan_card')
     @classmethod
@@ -184,27 +220,8 @@ class UserBase(BaseModel):
 
     @validator("address", pre=True, always=False)
     def validate_admin_address(cls, v: Optional[str]) -> Optional[str]:
-        """Admin address validator: disallow emojis and normalize"""
-        if v is None:
-            return v
-        addr = v.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+        """Admin address validator: disallow emojis and numbers-only input."""
+        return validate_address_text(v)
 
     @field_validator('email')
     @classmethod
@@ -221,11 +238,8 @@ class UserBase(BaseModel):
     @field_validator('resignation_date')
     @classmethod
     def validate_resignation_date(cls, v: Optional[datetime]) -> Optional[datetime]:
-        """Validate resignation date is not in the future beyond reasonable limits"""
-        if v is None:
-            return v
-        if v < datetime(1900, 1, 1):
-            raise ValueError('Resignation date cannot be before 1900')
+        """Validate resignation date is not before 1900 and not in the future."""
+        validate_resignation_date_bounds(v)
         return v
 
     @model_validator(mode='after')
@@ -429,27 +443,8 @@ class AdminCreate(BaseModel):
 
     @validator("address", pre=True, always=False)
     def validate_address_admincreate(cls, v: Optional[str]) -> Optional[str]:
-        """Disallow emojis in admin-created addresses"""
-        if v is None:
-            return v
-        addr = v.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+        """Disallow emojis and numbers-only addresses in AdminCreate."""
+        return validate_address_text(v)
     
     @validator("phone")
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
@@ -566,27 +561,8 @@ class AdminUpdate(BaseModel):
 
     @validator("address", pre=True, always=False)
     def validate_address_adminupdate(cls, v: Optional[str]) -> Optional[str]:
-        """Disallow emojis in admin-updated addresses"""
-        if v is None:
-            return v
-        addr = v.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+        """Disallow emojis and numbers-only addresses in AdminUpdate."""
+        return validate_address_text(v)
     
     email: Optional[EmailStr] = None
     employee_id: Optional[str] = None

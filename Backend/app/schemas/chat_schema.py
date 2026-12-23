@@ -6,6 +6,7 @@ class ChatUserSchema(BaseModel):
     user_id: int
     name: str
     role: str
+    profile_photo: Optional[str] = None
 
 
 class GroupChatMemberOut(BaseModel):
@@ -15,6 +16,7 @@ class GroupChatMemberOut(BaseModel):
     role: str
     group_role: str
     joined_at: Optional[datetime] = None
+    profile_photo: Optional[str] = None
 
     @field_validator("role", "group_role", mode="before")
     @classmethod

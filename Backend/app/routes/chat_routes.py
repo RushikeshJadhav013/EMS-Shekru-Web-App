@@ -7,7 +7,7 @@ import re
 import shutil
 import uuid
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy import and_, or_
 
@@ -141,11 +141,20 @@ def _assert_chat_member(db: Session, chat_id: str, user_id: int) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Not a member of this chat")
 
 
+def _normalize_profile_photo(photo_path: Optional[str]) -> Optional[str]:
+    if not photo_path:
+        return None
+    normalized = str(photo_path).strip().replace("\\", "/")
+    return normalized or None
+
+
 def _chat_session_scope_filters(scope: dict) -> list:
     clauses = [ChatSession.company_id == scope["company_id"]]
     branch_id = scope.get("branch_id")
     if branch_id is not None:
-        clauses.append(ChatSession.branch_id == branch_id)
+        clauses.append(
+            or_(ChatSession.branch_id == branch_id, ChatSession.branch_id.is_(None))
+        )
     return clauses
 
 
@@ -348,6 +357,7 @@ def list_chat_eligible_users(
             user_id=u.user_id,
             name=u.name,
             role=u.role.value if hasattr(u.role, "value") else str(u.role),
+            profile_photo=_normalize_profile_photo(getattr(u, "profile_photo", None)),
         )
         for u in users
     ]
@@ -551,6 +561,7 @@ def list_group_chat_members(
             role=user.role.value if hasattr(user.role, "value") else str(user.role),
             group_role=member.role,
             joined_at=member.joined_at,
+            profile_photo=_normalize_profile_photo(getattr(user, "profile_photo", None)),
         )
         for member, user in rows
     ]
@@ -1066,6 +1077,7 @@ def list_user_chat_sessions(
 
     sessions = (
         db.query(ChatSession)
+        .options(joinedload(ChatSession.members).joinedload(ChatMember.user))
         .join(ChatMember, ChatMember.chat_id == ChatSession.chat_id)
         .filter(
             ChatMember.user_id == current.user_id,

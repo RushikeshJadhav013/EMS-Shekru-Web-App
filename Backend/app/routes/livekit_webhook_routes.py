@@ -16,6 +16,7 @@ from app.db.models.call_reliability import (
 from app.core.config import settings
 from app.utils.timezone import now_ist
 from app.realtime.socketio_app import emit_call_event
+from app.routes.call_routes import cancel_ringing_timeout
 
 
 router = APIRouter(
@@ -241,6 +242,7 @@ async def receive_livekit_webhook(request: Request):
     notification_users = []
     notifications = []
     room_cleanup_required = False
+    cancel_timeout_call_id = None
 
     try:
         # ----------------------------------------------------
@@ -273,6 +275,9 @@ async def receive_livekit_webhook(request: Request):
         if not room_name:
             db.commit()
 
+        if cancel_timeout_call_id is not None or call.status in TERMINAL_STATUSES:
+            cancel_ringing_timeout(call_id)
+
             return {
                 "message": "Webhook acknowledged; room information missing",
                 "event": event_type,
@@ -287,6 +292,9 @@ async def receive_livekit_webhook(request: Request):
 
         if not call:
             db.commit()
+
+        if cancel_timeout_call_id is not None or call.status in TERMINAL_STATUSES:
+            cancel_ringing_timeout(call_id)
 
             return {
                 "message": "Room not found; event ignored",
@@ -332,6 +340,19 @@ async def receive_livekit_webhook(request: Request):
 
                     if call.started_at is None:
                         call.started_at = current_time
+
+                    has_pending_invited = (
+                        db.query(CallParticipant.id)
+                        .filter(
+                            CallParticipant.call_id == call_id,
+                            CallParticipant.user_id != call.initiated_by,
+                            CallParticipant.status == "invited",
+                        )
+                        .first()
+                        is not None
+                    )
+                    if not has_pending_invited:
+                        cancel_timeout_call_id = call_id
 
                     notification_users = [
                         uid
@@ -546,6 +567,7 @@ async def receive_livekit_webhook(request: Request):
                     else "missed"
                 )
                 call.ended_at = call.ended_at or current_time
+                cancel_timeout_call_id = call_id
 
                 notifications.append(
                     (
@@ -581,6 +603,9 @@ async def receive_livekit_webhook(request: Request):
         # Event record, call state, participant state and cleanup
         # job are committed atomically.
         db.commit()
+
+        if cancel_timeout_call_id is not None or call.status in TERMINAL_STATUSES:
+            cancel_ringing_timeout(call_id)
 
     except Exception as exc:
         db.rollback()

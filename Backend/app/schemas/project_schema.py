@@ -1,9 +1,34 @@
 from datetime import date, datetime
 from typing import Optional, Literal
 
-from pydantic import BaseModel, Field, constr, model_validator
+from pydantic import BaseModel, Field, constr, field_validator, model_validator
 
 ProjectStatusLiteral = Literal["planned", "in_progress", "completed", "archived", "cancelled"]
+MIN_PROJECT_DATE = date(1900, 1, 1)
+MAX_PROJECT_DATE = date(2100, 12, 31)
+
+
+def validate_project_date_bounds(value: Optional[date], field_label: str) -> Optional[date]:
+    """Ensure project dates stay within calendar years 1900-2100."""
+    if value is None:
+        return None
+    if value < MIN_PROJECT_DATE or value > MAX_PROJECT_DATE:
+        raise ValueError(
+            f"{field_label} must be between {MIN_PROJECT_DATE.isoformat()} and {MAX_PROJECT_DATE.isoformat()}"
+        )
+    return value
+
+
+class _ProjectDateValidationMixin:
+    @field_validator("start_date")
+    @classmethod
+    def _validate_start_date_bounds(cls, v: Optional[date]) -> Optional[date]:
+        return validate_project_date_bounds(v, "start_date")
+
+    @field_validator("end_date")
+    @classmethod
+    def _validate_end_date_bounds(cls, v: Optional[date]) -> Optional[date]:
+        return validate_project_date_bounds(v, "end_date")
 
 
 class ProjectBase(BaseModel):
@@ -17,11 +42,11 @@ class ProjectBase(BaseModel):
     end_date: Optional[date] = Field(None, description="Planned end date")
 
 
-class ProjectCreate(ProjectBase):
+class ProjectCreate(_ProjectDateValidationMixin, ProjectBase):
     """Payload for creating a project. PIC is always Admin/HR (current user)."""
 
 
-class ProjectUpdate(BaseModel):
+class ProjectUpdate(_ProjectDateValidationMixin, BaseModel):
     name: Optional[constr(min_length=3, max_length=255, strip_whitespace=True)] = None
     description: Optional[constr(max_length=5000, strip_whitespace=True)] = None
     status: Optional[ProjectStatusLiteral] = None
