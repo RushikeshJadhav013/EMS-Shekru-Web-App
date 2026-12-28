@@ -42,3 +42,21 @@ class CallTokenResponse(BaseModel):
     livekit_url: str
     token: str
     connected_at: Optional[ISTDateTime] = None
+
+
+class CallHistoryParticipantOut(BaseModel):
+    user_id: int
+    name: str
+    profile_photo: Optional[str] = None
+    status: str
+
+
+class CallHistoryDeleteRequest(BaseModel):
+    call_ids: Optional[List[int]] = None
+
+
+class ScreenShareResponse(BaseModel):
+    call_id: int
+    presenter_user_id: Optional[int] = None
+    is_sharing: bool
+    message: str

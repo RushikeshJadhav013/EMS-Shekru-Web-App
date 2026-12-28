@@ -225,6 +225,26 @@ try:
             col_row = col_result.first()
             if not bool(col_row[0] if col_row else 0):
                 conn.execute(text(col_ddl))
+
+        for table_name, col_name, col_ddl in (
+            ("calls", "presenter_user_id", "ALTER TABLE calls ADD COLUMN presenter_user_id INT NULL"),
+            ("call_participants", "deleted_at", "ALTER TABLE call_participants ADD COLUMN deleted_at DATETIME NULL"),
+        ):
+            col_result = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = :tbl
+                      AND COLUMN_NAME = :col
+                    """
+                ),
+                {"tbl": table_name, "col": col_name},
+            )
+            col_row = col_result.first()
+            if not bool(col_row[0] if col_row else 0):
+                conn.execute(text(col_ddl))
 except Exception as _e:
     # Fail-soft: app will still boot; detailed error returned via middleware if used
     pass
