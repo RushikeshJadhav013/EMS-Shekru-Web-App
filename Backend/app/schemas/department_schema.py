@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 from datetime import datetime
+from app.utils.timezone import ISTDateTime
 
 
 def _require_non_blank_text(value: str, field_label: str) -> str:
@@ -67,8 +68,8 @@ class DepartmentStatusUpdate(BaseModel):
 class DepartmentOut(DepartmentBase):
     id: int
     company_id: int
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    created_at: Optional[ISTDateTime] = None
+    updated_at: Optional[ISTDateTime] = None
 
     model_config = {"from_attributes": True}
 

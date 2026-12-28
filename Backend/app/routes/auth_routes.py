@@ -26,6 +26,7 @@ from app.crud.user_crud import (
     reset_pin_attempts,
 )
 from app.utils.employee_status import is_ex_employee
+from app.utils.timezone import to_ist_iso
 from app.db.models.company import Company
 from app.db.models.company_branch import CompanyBranch
 from app.db.models.branch_admin_assignment import BranchAdminAssignment
@@ -83,7 +84,7 @@ def _issue_user_login_response(user: User, db: Session) -> dict:
         "name": user.name,
         "department": user.department,
         "designation": user.designation,
-        "joining_date": user.joining_date.isoformat() if user.joining_date else None,
+        "joining_date": to_ist_iso(user.joining_date),
         "profile_photo": user.profile_photo,
         "is_pin_set": bool(user.is_pin_set),
         "requires_pin_setup": not bool(user.is_pin_set),
@@ -128,7 +129,7 @@ def login_with_pin(payload: LoginPinRequest, db: Session = Depends(get_db)):
             detail={
                 "message": "PIN is temporarily locked due to too many failed attempts.",
                 "retry_after_seconds": remaining,
-                "pin_locked_until": user.pin_locked_until.isoformat() if user.pin_locked_until else None,
+                "pin_locked_until": to_ist_iso(user.pin_locked_until),
             },
         )
 
@@ -142,7 +143,7 @@ def login_with_pin(payload: LoginPinRequest, db: Session = Depends(get_db)):
                 detail={
                     "message": "PIN is temporarily locked due to too many failed attempts.",
                     "retry_after_seconds": remaining,
-                    "pin_locked_until": user.pin_locked_until.isoformat() if user.pin_locked_until else None,
+                    "pin_locked_until": to_ist_iso(user.pin_locked_until),
                 },
             )
         raise HTTPException(
@@ -306,7 +307,7 @@ def get_me(
         "role": role_value,
         "department": current_user.department,
         "designation": current_user.designation,
-        "joining_date": current_user.joining_date.isoformat() if current_user.joining_date else None,
+        "joining_date": to_ist_iso(current_user.joining_date),
         "profile_photo": current_user.profile_photo,
         "is_active": bool(current_user.is_active),
         "is_pin_set": bool(getattr(current_user, "is_pin_set", False)),

@@ -20,6 +20,7 @@ from app.schemas.subscription_schema import (
     BranchSubscriptionUpdate,
 )
 from app.enums import RoleEnum
+from app.utils.timezone import ensure_ist_aware, now_ist_aware
 from datetime import datetime, timedelta
 from typing import Optional
 import calendar
@@ -149,11 +150,12 @@ def create_admin_subscription(
     
     if existing:
         # Update existing subscription; new plan should start after the current term ends
-        current_end = existing.end_date
-        scheduled_start = current_end if current_end and current_end > datetime.now() else datetime.now()
+        current_end = ensure_ist_aware(existing.end_date)
+        now = now_ist_aware()
+        scheduled_start = current_end if current_end and current_end > now else now
 
         existing_duration = (
-            (existing.end_date - existing.start_date)
+            (ensure_ist_aware(existing.end_date) - ensure_ist_aware(existing.start_date))
             if (existing.end_date and existing.start_date)
             else None
         )
@@ -163,7 +165,7 @@ def create_admin_subscription(
         existing.start_date = scheduled_start
         if subscription.end_date is not None:
             # Use provided end date but ensure it isn't before the scheduled start
-            existing.end_date = max(subscription.end_date, scheduled_start)
+            existing.end_date = max(ensure_ist_aware(subscription.end_date), scheduled_start)
         else:
             # Preserve the previous duration; fall back to 1 year
             preserved_duration = existing_duration or default_duration
@@ -176,7 +178,7 @@ def create_admin_subscription(
     
     # If no subscription exists, do NOT auto-assign any free trial.
     # Require explicit end_date (or set end_date to NULL via DB if you intend "no expiry").
-    scheduled_start = datetime.now()
+    scheduled_start = now_ist_aware()
     if subscription.end_date is None:
         raise ValueError("No existing subscription found. Provide an explicit end_date for the new subscription.")
 
@@ -184,7 +186,7 @@ def create_admin_subscription(
         admin_id=subscription.admin_id,
         plan_id=subscription.plan_id,
         start_date=scheduled_start,
-        end_date=max(subscription.end_date, scheduled_start),
+        end_date=max(ensure_ist_aware(subscription.end_date), scheduled_start),
         is_active=True,
         created_by=created_by
     )
@@ -244,8 +246,9 @@ def update_admin_subscription(
 
     # If admin accepts the subscription, set a 1-year tenure starting now
     if update_data.pop("accept_subscription", False):
-        current_end = subscription.end_date
-        scheduled_start = current_end if current_end and current_end > datetime.now() else datetime.now()
+        current_end = ensure_ist_aware(subscription.end_date)
+        now = now_ist_aware()
+        scheduled_start = current_end if current_end and current_end > now else now
         subscription.start_date = scheduled_start
         subscription.end_date = scheduled_start + timedelta(days=365)
         subscription.is_active = True
@@ -300,7 +303,7 @@ def check_admin_subscription_limit(
         return (True, current_count, float('inf'))
     
     # Check if subscription has expired
-    if subscription.end_date and subscription.end_date < datetime.now():
+    if subscription.end_date and ensure_ist_aware(subscription.end_date) < now_ist_aware():
         current_count = get_admin_user_count(db, admin_id)
         return (True, current_count, float('inf'))
     
@@ -381,7 +384,7 @@ def assign_company_subscription(
         raise ValueError("Subscription plan not found or inactive")
 
     existing = db.query(CompanySubscription).filter(CompanySubscription.company_id == subscription.company_id).first()
-    start = datetime.now()
+    start = now_ist_aware()
     end = _add_months(start, int(plan.duration_months))
 
     if existing:
@@ -423,7 +426,7 @@ def assign_branch_subscription(
         raise ValueError("Subscription plan not found or inactive")
 
     existing = db.query(BranchSubscription).filter(BranchSubscription.branch_id == subscription.branch_id).first()
-    start = datetime.now()
+    start = now_ist_aware()
     end = _add_months(start, int(plan.duration_months))
 
     if existing:
@@ -473,7 +476,7 @@ def update_company_subscription(
         if not plan or not plan.is_active:
             raise ValueError("Subscription plan not found or inactive")
         # Reset term on plan change
-        start = datetime.now()
+        start = now_ist_aware()
         sub.plan_id = data["plan_id"]
         sub.start_date = start
         sub.end_date = _add_months(start, int(plan.duration_months))
@@ -500,7 +503,7 @@ def update_branch_subscription(
         plan = db.query(SubscriptionPlan).filter(SubscriptionPlan.plan_id == data["plan_id"]).first()
         if not plan or not plan.is_active:
             raise ValueError("Subscription plan not found or inactive")
-        start = datetime.now()
+        start = now_ist_aware()
         sub.plan_id = data["plan_id"]
         sub.start_date = start
         sub.end_date = _add_months(start, int(plan.duration_months))
@@ -523,7 +526,7 @@ def check_company_branch_subscription_limit(
     Rule: if branch_id has active, non-expired subscription -> use it, else use company subscription.
     If no subscription found -> unlimited (current behavior).
     """
-    now = datetime.now()
+    now = now_ist_aware()
 
     # Count current users in scope
     if branch_id is not None:
@@ -536,7 +539,7 @@ def check_company_branch_subscription_limit(
             return False
         if end_date is None:
             return True
-        return end_date >= now
+        return ensure_ist_aware(end_date) >= now
 
     # Prefer branch subscription when branch scope is present
     if branch_id is not None:

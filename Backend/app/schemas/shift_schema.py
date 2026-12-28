@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, field_validator, validator
 from datetime import time, date, datetime
 from typing import Optional, List
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class ShiftBase(BaseModel):
@@ -61,15 +62,15 @@ class ShiftUpdate(BaseModel):
 class ShiftOut(ShiftBase):
     shift_id: int
     company_id: int = Field(..., gt=0)
-    created_at: datetime
-    updated_at: Optional[datetime]
+    created_at: ISTDateTime
+    updated_at: Optional[ISTDateTime]
 
     model_config = {"from_attributes": True}
 
 
 def _validate_assignment_date_not_past(assignment_date: date) -> date:
     """Reject shift assignment dates earlier than today."""
-    if assignment_date < date.today():
+    if assignment_date < today_ist():
         raise ValueError("Shift assignment date cannot be in the past")
     return assignment_date
 
@@ -128,8 +129,8 @@ class ShiftAssignmentOut(ShiftAssignmentBase):
     assignment_id: int
     assigned_by: Optional[int]
     is_reassigned: bool
-    created_at: datetime
-    updated_at: Optional[datetime]
+    created_at: ISTDateTime
+    updated_at: Optional[ISTDateTime]
     user: Optional[UserBasicInfo] = None
     shift: Optional[ShiftOut] = None
 
@@ -169,7 +170,7 @@ class ShiftNotificationOut(BaseModel):
     title: str
     message: str
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
     shift_assignment: Optional[ShiftAssignmentOut] = None
 
     model_config = {"from_attributes": True}

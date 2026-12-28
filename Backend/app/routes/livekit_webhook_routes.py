@@ -14,9 +14,10 @@ from app.db.models.call_reliability import (
     CallCleanupJob,
 )
 from app.core.config import settings
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, to_ist_iso
 from app.realtime.socketio_app import emit_call_event
 from app.routes.call_routes import cancel_ringing_timeout
+from app.services.call_chat_log import emit_call_chat_event, persist_call_chat_event
 
 
 router = APIRouter(
@@ -243,6 +244,7 @@ async def receive_livekit_webhook(request: Request):
     notifications = []
     room_cleanup_required = False
     cancel_timeout_call_id = None
+    chat_event = None
 
     try:
         # ----------------------------------------------------
@@ -367,6 +369,8 @@ async def receive_livekit_webhook(request: Request):
                                 "call_id": call_id,
                                 "joined_by": user_id,
                                 "status": "joined",
+                                "connected_at": to_ist_iso(call.started_at),
+                                "timestamp": to_ist_iso(current_time),
                                 "source": "livekit_webhook",
                             },
                         )
@@ -394,6 +398,21 @@ async def receive_livekit_webhook(request: Request):
                     participant.status = "left"
                     participant.left_at = current_time
 
+                    if call.presenter_user_id is not None and int(call.presenter_user_id) == int(user_id):
+                        call.presenter_user_id = None
+                        notifications.append(
+                            (
+                                "call:screen_share_stopped",
+                                {
+                                    "call_id": call_id,
+                                    "presenter_user_id": None,
+                                    "stopped_by": user_id,
+                                    "timestamp": to_ist_iso(current_time),
+                                    "source": "livekit_webhook",
+                                },
+                            )
+                        )
+
                     notification_users = _get_participant_ids(
                         db,
                         call_id,
@@ -406,6 +425,7 @@ async def receive_livekit_webhook(request: Request):
                                 "call_id": call_id,
                                 "left_by": user_id,
                                 "status": "left",
+                                "timestamp": to_ist_iso(current_time),
                                 "source": "livekit_webhook",
                             },
                         )
@@ -432,6 +452,7 @@ async def receive_livekit_webhook(request: Request):
 
                         call.status = final_status
                         call.ended_at = call.ended_at or current_time
+                        call.presenter_user_id = None
 
                         pending = (
                             db.query(CallParticipant)
@@ -451,6 +472,7 @@ async def receive_livekit_webhook(request: Request):
                         )
 
                         room_cleanup_required = True
+                        chat_event = persist_call_chat_event(db, call)
 
                         notifications.append(
                             (
@@ -458,6 +480,7 @@ async def receive_livekit_webhook(request: Request):
                                 {
                                     "call_id": call_id,
                                     "status": final_status,
+                                    "timestamp": to_ist_iso(current_time),
                                     "source": "livekit_webhook",
                                 },
                             )
@@ -500,6 +523,7 @@ async def receive_livekit_webhook(request: Request):
                                 "call_id": call_id,
                                 "missed_user_id": user_id,
                                 "status": "missed",
+                                "timestamp": to_ist_iso(current_time),
                                 "source": "livekit_webhook",
                             },
                         )
@@ -518,8 +542,10 @@ async def receive_livekit_webhook(request: Request):
                     if remaining_joined == 0 and remaining_pending == 0:
                         call.status = "missed"
                         call.ended_at = call.ended_at or current_time
+                        call.presenter_user_id = None
 
                         room_cleanup_required = True
+                        chat_event = persist_call_chat_event(db, call)
 
                         notifications.append(
                             (
@@ -527,6 +553,7 @@ async def receive_livekit_webhook(request: Request):
                                 {
                                     "call_id": call_id,
                                     "status": "missed",
+                                    "timestamp": to_ist_iso(current_time),
                                     "source": "livekit_webhook",
                                 },
                             )
@@ -567,7 +594,9 @@ async def receive_livekit_webhook(request: Request):
                     else "missed"
                 )
                 call.ended_at = call.ended_at or current_time
+                call.presenter_user_id = None
                 cancel_timeout_call_id = call_id
+                chat_event = persist_call_chat_event(db, call)
 
                 notifications.append(
                     (
@@ -575,6 +604,7 @@ async def receive_livekit_webhook(request: Request):
                         {
                             "call_id": call_id,
                             "status": call.status,
+                            "timestamp": to_ist_iso(current_time),
                             "source": "livekit_webhook",
                         },
                     )
@@ -624,6 +654,7 @@ async def receive_livekit_webhook(request: Request):
         db.close()
 
     # Emit Socket.IO events only after the database commit succeeds.
+    await emit_call_chat_event(chat_event)
     for event_name, payload in notifications:
         await _emit_to_users(
             notification_users,

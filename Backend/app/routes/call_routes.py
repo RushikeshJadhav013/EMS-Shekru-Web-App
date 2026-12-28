@@ -4,8 +4,10 @@ import uuid
 import asyncio
 import logging
 from datetime import timedelta
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from livekit import api
 
@@ -14,13 +16,19 @@ from app.db.database import get_db, SessionLocal
 from app.db.models.user import User
 from app.db.models.chat import ChatSession, ChatMember
 from app.db.models.call import Call, CallParticipant
-from app.schemas.call_schema import CallStartRequest, CallTokenResponse
+from app.schemas.call_schema import (
+    CallHistoryDeleteRequest,
+    CallStartRequest,
+    CallTokenResponse,
+    ScreenShareResponse,
+)
 from app.core.config import settings
 from app.enums import RoleEnum
 from app.utils.employee_status import is_ex_employee
 from app.utils.tenant_scope import user_in_tenant_scope_clauses
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, to_ist_iso
 from app.realtime.socketio_app import emit_call_event, emit_incoming_call
+from app.services.call_chat_log import emit_call_chat_event, persist_call_chat_event
 from app.services.call_reliability import (
     enqueue_room_cleanup,
     enqueue_participant_cleanup,
@@ -393,6 +401,7 @@ def _finalize_if_no_invitees(
 
         call.status = final_status
         call.ended_at = call.ended_at or current_time
+        call.presenter_user_id = None
 
         initiator = (
             db.query(CallParticipant)
@@ -499,6 +508,7 @@ async def _mark_call_missed_after_timeout(
 
                     call.status = final_status
                     call.ended_at = call.ended_at or current_time
+                    call.presenter_user_id = None
                     call_ended = True
                     room_name = call.room_name
 
@@ -527,6 +537,7 @@ async def _mark_call_missed_after_timeout(
                             initiator.status = "left"
                             initiator.left_at = current_time
 
+            chat_event = persist_call_chat_event(db, call) if call_ended else None
             db.commit()
 
             initiator_id = call.initiated_by
@@ -553,6 +564,7 @@ async def _mark_call_missed_after_timeout(
                 {
                     "call_id": call_id,
                     "status": "missed",
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -568,6 +580,7 @@ async def _mark_call_missed_after_timeout(
                     "call_id": call_id,
                     "missed_user_ids": missed_user_ids,
                     "status": final_status or "active",
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -575,12 +588,14 @@ async def _mark_call_missed_after_timeout(
             await _delete_livekit_room(room_name)
 
         if call_ended:
+            await emit_call_chat_event(chat_event)
             await _notify_all_participants(
                 participant_ids,
                 "call:ended",
                 {
                     "call_id": call_id,
                     "status": final_status,
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -740,6 +755,7 @@ async def _cleanup_stale_active_calls():
 
             call.status = final_status
             call.ended_at = call.ended_at or current_time
+            call.presenter_user_id = None
             room_name = call.room_name
 
             participants = (
@@ -763,6 +779,7 @@ async def _cleanup_stale_active_calls():
                     item.status = "missed"
                     item.left_at = current_time
 
+            chat_event = persist_call_chat_event(db, call)
             db.commit()
 
         except Exception:
@@ -785,6 +802,7 @@ async def _cleanup_stale_active_calls():
         ):
             await _delete_livekit_room(room_name)
 
+        await emit_call_chat_event(chat_event)
         await _notify_all_participants(
             participant_ids,
             "call:ended",
@@ -792,6 +810,7 @@ async def _cleanup_stale_active_calls():
                 "call_id": call_id,
                 "status": final_status,
                 "source": "stale_cleanup",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -930,6 +949,71 @@ async def start_call(
         int(current_user.user_id),
     )
 
+    # Reconcile any lingering active/ringing participation for caller so back-to-back calls never stall.
+    cleanup_notifications: list[tuple[list[int], str, dict]] = []
+    cleanup_chat_events: list[tuple[str, str, dict]] = []
+    cleanup_rooms: list[str] = []
+
+    prior_rows = (
+        db.query(Call, CallParticipant)
+        .join(CallParticipant, CallParticipant.call_id == Call.call_id)
+        .filter(
+            Call.company_id == scope.get("company_id"),
+            Call.status.in_(ACTIVE_CALL_STATUSES),
+            CallParticipant.user_id == current_user.user_id,
+            CallParticipant.status.in_(["invited", "accepted", "joined"]),
+        )
+        .with_for_update()
+        .all()
+    )
+    recon_now = now_ist()
+    for prev_call, prev_part in prior_rows:
+        if prev_part.status == "joined":
+            prev_part.status = "left"
+            prev_part.left_at = recon_now
+            if prev_call.presenter_user_id == current_user.user_id:
+                prev_call.presenter_user_id = None
+        elif int(prev_call.initiated_by) == int(current_user.user_id):
+            prev_part.status = "left" if prev_call.started_at else "missed"
+            prev_part.left_at = recon_now
+            if prev_call.status == "ringing":
+                pending_others = (
+                    db.query(CallParticipant)
+                    .filter(
+                        CallParticipant.call_id == prev_call.call_id,
+                        CallParticipant.status.in_(["invited", "accepted"]),
+                    )
+                    .with_for_update()
+                    .all()
+                )
+                for p in pending_others:
+                    p.status = "missed"
+                    p.left_at = recon_now
+
+        prev_ended = _finalize_if_no_invitees(
+            db,
+            prev_call,
+            final_status="ended" if prev_call.started_at else "missed",
+        )
+        if prev_ended:
+            prev_call.presenter_user_id = None
+            cancel_ringing_timeout(prev_call.call_id)
+            cleanup_rooms.append(prev_call.room_name)
+            evt = persist_call_chat_event(db, prev_call)
+            if evt:
+                cleanup_chat_events.append(evt)
+            cleanup_notifications.append(
+                (
+                    _get_call_participant_ids(db, prev_call.call_id),
+                    "call:ended",
+                    {
+                        "call_id": prev_call.call_id,
+                        "status": prev_call.status,
+                        "timestamp": to_ist_iso(recon_now),
+                    },
+                )
+            )
+
     participant_ids = list(
         dict.fromkeys(payload.participant_ids)
     )
@@ -1056,10 +1140,10 @@ async def start_call(
     finally:
         await _close_livekit_client(lkapi)
 
-    for participant_id in participant_ids:
+    async def _send_ring(pid: int):
         try:
             await emit_incoming_call(
-                participant_id,
+                pid,
                 {
                     "call_id": call_id,
                     "chat_id": payload.chat_id,
@@ -1071,14 +1155,23 @@ async def start_call(
                     "call_type": payload.call_type,
                     "room_name": room_name,
                     "status": "ringing",
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
-
         except Exception:
             logger.exception(
                 "Incoming call notification failed: user_id=%s",
-                participant_id,
+                pid,
             )
+
+    for prev_room in cleanup_rooms:
+        await _delete_livekit_room(prev_room)
+    for prev_pids, prev_evt_name, prev_payload in cleanup_notifications:
+        await _notify_all_participants(prev_pids, prev_evt_name, prev_payload)
+    for prev_chat_evt in cleanup_chat_events:
+        await emit_call_chat_event(prev_chat_evt)
+
+    await asyncio.gather(*(_send_ring(pid) for pid in participant_ids))
 
     _schedule_ringing_timeout(
         call_id,
@@ -1090,6 +1183,7 @@ async def start_call(
         room_name=room_name,
         livekit_url=settings.LIVEKIT_URL,
         token=token,
+        connected_at=call.started_at,
     )
 
 
@@ -1148,6 +1242,8 @@ async def accept_call(
             "call_id": call.call_id,
             "accepted_by": current_user.user_id,
             "status": "accepted",
+            "connected_at": to_ist_iso(call.started_at),
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1214,6 +1310,7 @@ async def reject_call(
         call_id,
     )
 
+    chat_event = persist_call_chat_event(db, call) if call_ended else None
     db.commit()
 
     if call_ended or not has_other_invited:
@@ -1226,6 +1323,7 @@ async def reject_call(
             "call_id": call_id,
             "rejected_by": current_user.user_id,
             "status": call_status,
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1233,6 +1331,7 @@ async def reject_call(
         cancel_ringing_timeout(call_id)
 
         await _delete_livekit_room(room_name)
+        await emit_call_chat_event(chat_event)
 
         await _notify_all_participants(
             participant_ids,
@@ -1240,6 +1339,7 @@ async def reject_call(
             {
                 "call_id": call_id,
                 "status": "rejected",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -1304,18 +1404,30 @@ async def join_call(
         current_user,
     )
 
+    updated_call = False
+    if not is_initiator and call.started_at is None:
+        call.started_at = now_ist()
+        if call.status == "ringing":
+            call.status = "active"
+        updated_call = True
+
     if participant.status in ("left", "missed"):
         participant.status = (
             "invited" if is_initiator else "accepted"
         )
         participant.left_at = None
+        updated_call = True
+
+    if updated_call:
         db.commit()
+        db.refresh(call)
 
     return CallTokenResponse(
         call_id=call.call_id,
         room_name=call.room_name,
         livekit_url=settings.LIVEKIT_URL,
         token=token,
+        connected_at=call.started_at,
     )
 
 
@@ -1362,6 +1474,11 @@ async def leave_call(
     participant.status = "left"
     participant.left_at = current_time
 
+    presenter_cleared = False
+    if call.presenter_user_id is not None and int(call.presenter_user_id) == int(current_user.user_id):
+        call.presenter_user_id = None
+        presenter_cleared = True
+
     db.flush()
 
     remaining_joined = (
@@ -1393,6 +1510,7 @@ async def leave_call(
     if call_ended:
         call.status = "ended"
         call.ended_at = call.ended_at or current_time
+        call.presenter_user_id = None
 
         pending = (
             db.query(CallParticipant)
@@ -1416,12 +1534,26 @@ async def leave_call(
     )
 
     call_status = call.status
+    chat_event = persist_call_chat_event(db, call) if call_ended else None
 
     db.commit()
+
+    if presenter_cleared:
+        await _notify_all_participants(
+            participant_ids,
+            "call:screen_share_stopped",
+            {
+                "call_id": call_id,
+                "presenter_user_id": None,
+                "stopped_by": current_user.user_id,
+                "timestamp": to_ist_iso(current_time),
+            },
+        )
 
     if call_ended:
         cancel_ringing_timeout(call_id)
         await _delete_livekit_room(room_name)
+        await emit_call_chat_event(chat_event)
 
     else:
         await _remove_livekit_participant(
@@ -1436,6 +1568,7 @@ async def leave_call(
             "call_id": call_id,
             "left_by": current_user.user_id,
             "status": "left",
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1447,6 +1580,7 @@ async def leave_call(
                 "call_id": call_id,
                 "ended_by": current_user.user_id,
                 "status": "ended",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -1479,6 +1613,12 @@ async def end_call(
         scope,
     )
 
+    if int(call.initiated_by) != int(current_user.user_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the call creator can end the call for everyone. Use /leave to exit.",
+        )
+
     if call.status in TERMINAL_CALL_STATUSES:
         return {
             "message": "Call has already ended",
@@ -1490,6 +1630,7 @@ async def end_call(
 
     call.status = "ended"
     call.ended_at = current_time
+    call.presenter_user_id = None
 
     participants = (
         db.query(CallParticipant)
@@ -1513,12 +1654,14 @@ async def end_call(
             item.left_at = current_time
 
     room_name = call.room_name
+    chat_event = persist_call_chat_event(db, call)
 
     db.commit()
 
     cancel_ringing_timeout(call_id)
 
     await _delete_livekit_room(room_name)
+    await emit_call_chat_event(chat_event)
 
     await _notify_all_participants(
         participant_ids,
@@ -1527,6 +1670,7 @@ async def end_call(
             "call_id": call_id,
             "ended_by": current_user.user_id,
             "status": "ended",
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1594,6 +1738,7 @@ async def mark_missed_call(
         call_id,
     )
 
+    chat_event = persist_call_chat_event(db, call) if call_ended else None
     db.commit()
 
     if call_ended or not has_other_invited:
@@ -1606,6 +1751,7 @@ async def mark_missed_call(
             "call_id": call_id,
             "missed_by": current_user.user_id,
             "status": call_status,
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1613,6 +1759,7 @@ async def mark_missed_call(
         cancel_ringing_timeout(call_id)
 
         await _delete_livekit_room(room_name)
+        await emit_call_chat_event(chat_event)
 
         await _notify_all_participants(
             participant_ids,
@@ -1620,6 +1767,7 @@ async def mark_missed_call(
             {
                 "call_id": call_id,
                 "status": "missed",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -1628,6 +1776,102 @@ async def mark_missed_call(
         "call_id": call_id,
         "status": call_status,
     }
+
+
+# ============================================================
+# SCREEN SHARING (SINGLE PRESENTER LOCK)
+# ============================================================
+
+@router.post("/{call_id}/screen-share/start", response_model=ScreenShareResponse)
+async def start_screen_share(
+    call_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    call, participant = _get_call_for_user(db, call_id, current_user, scope)
+    if call.status not in ACTIVE_CALL_STATUSES:
+        raise HTTPException(status_code=400, detail="Call has already ended")
+    is_initiator = int(call.initiated_by) == int(current_user.user_id)
+    allowed_statuses = ("invited", "accepted", "joined") if is_initiator else ("accepted", "joined")
+    if participant.status not in allowed_statuses:
+        raise HTTPException(status_code=403, detail="Join or accept the call before sharing your screen")
+
+    if call.presenter_user_id is not None and int(call.presenter_user_id) != int(current_user.user_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Another participant is already sharing their screen",
+        )
+
+    call.presenter_user_id = current_user.user_id
+    participant_ids = _get_call_participant_ids(db, call_id)
+    db.commit()
+
+    await _notify_all_participants(
+        participant_ids,
+        "call:screen_share_started",
+        {
+            "call_id": call_id,
+            "presenter_user_id": current_user.user_id,
+            "presenter_name": current_user.name,
+            "timestamp": to_ist_iso(now_ist()),
+        },
+    )
+
+    return ScreenShareResponse(
+        call_id=call_id,
+        presenter_user_id=current_user.user_id,
+        is_sharing=True,
+        message="Screen sharing started",
+    )
+
+
+@router.post("/{call_id}/screen-share/stop", response_model=ScreenShareResponse)
+async def stop_screen_share(
+    call_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    call, _ = _get_call_for_user(db, call_id, current_user, scope)
+    if call.presenter_user_id is None:
+        return ScreenShareResponse(
+            call_id=call_id,
+            presenter_user_id=None,
+            is_sharing=False,
+            message="No active screen share",
+        )
+
+    if (
+        int(call.presenter_user_id) != int(current_user.user_id)
+        and int(call.initiated_by) != int(current_user.user_id)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the active presenter or call creator can stop screen sharing",
+        )
+
+    call.presenter_user_id = None
+    participant_ids = _get_call_participant_ids(db, call_id)
+    db.commit()
+
+    await _notify_all_participants(
+        participant_ids,
+        "call:screen_share_stopped",
+        {
+            "call_id": call_id,
+            "presenter_user_id": None,
+            "stopped_by": current_user.user_id,
+            "timestamp": to_ist_iso(now_ist()),
+        },
+    )
+
+    return ScreenShareResponse(
+        call_id=call_id,
+        presenter_user_id=None,
+        is_sharing=False,
+        message="Screen sharing stopped",
+    )
 
 
 # ============================================================
@@ -1654,13 +1898,17 @@ def get_call_history(
         )
         .filter(
             CallParticipant.user_id == current_user.user_id,
+            CallParticipant.deleted_at.is_(None),
             Call.company_id == scope.get("company_id"),
         )
     )
 
     if scope.get("branch_id") is not None:
         query = query.filter(
-            Call.branch_id == scope.get("branch_id")
+            or_(
+                Call.branch_id == scope.get("branch_id"),
+                Call.branch_id.is_(None),
+            )
         )
 
     records = (
@@ -1670,30 +1918,141 @@ def get_call_history(
         .all()
     )
 
-    return [
-        {
-            "call_id": call.call_id,
-            "chat_id": call.chat_id,
-            "initiated_by": call.initiated_by,
-            "call_type": call.call_type,
-            "call_status": call.status,
-            "participant_status": participant.status,
-            "room_name": call.room_name,
-            "started_at": call.started_at,
-            "ended_at": call.ended_at,
-            "duration_seconds": (
-                max(
-                    0,
-                    int(
-                        (
-                            call.ended_at - call.started_at
-                        ).total_seconds()
-                    ),
-                )
-                if call.started_at and call.ended_at
-                else None
-            ),
-            "created_at": call.created_at,
-        }
-        for call, participant in records
-    ]
+    if not records:
+        return []
+
+    call_ids = [c.call_id for c, _ in records]
+    chat_ids = list({c.chat_id for c, _ in records})
+
+    all_participants = (
+        db.query(CallParticipant)
+        .filter(CallParticipant.call_id.in_(call_ids))
+        .all()
+    )
+    user_ids = {p.user_id for p in all_participants} | {c.initiated_by for c, _ in records}
+    users_by_id = {
+        u.user_id: u
+        for u in db.query(User).filter(User.user_id.in_(user_ids)).all()
+    }
+    chats_by_id = {
+        cs.chat_id: cs
+        for cs in db.query(ChatSession).filter(ChatSession.chat_id.in_(chat_ids)).all()
+    }
+    participants_by_call: dict[int, list[dict]] = {}
+    for p in all_participants:
+        usr = users_by_id.get(p.user_id)
+        participants_by_call.setdefault(p.call_id, []).append(
+            {
+                "user_id": p.user_id,
+                "name": usr.name if usr else str(p.user_id),
+                "profile_photo": _normalize_profile_photo(getattr(usr, "profile_photo", None)) if usr else None,
+                "status": p.status,
+            }
+        )
+
+    result = []
+    for call, participant in records:
+        initiator = users_by_id.get(call.initiated_by)
+        chat = chats_by_id.get(call.chat_id)
+        group_name = chat.name if (chat and chat.chat_type == "group") else None
+        result.append(
+            {
+                "call_id": call.call_id,
+                "chat_id": call.chat_id,
+                "chat_type": chat.chat_type if chat else None,
+                "group_name": group_name,
+                "initiated_by": call.initiated_by,
+                "initiator_name": initiator.name if initiator else str(call.initiated_by),
+                "initiator_profile_photo": _normalize_profile_photo(getattr(initiator, "profile_photo", None)) if initiator else None,
+                "call_type": call.call_type,
+                "call_status": call.status,
+                "participant_status": participant.status,
+                "participants": participants_by_call.get(call.call_id, []),
+                "room_name": call.room_name,
+                "started_at": to_ist_iso(call.started_at),
+                "connected_at": to_ist_iso(call.started_at),
+                "ended_at": to_ist_iso(call.ended_at),
+                "duration_seconds": (
+                    max(
+                        0,
+                        int(
+                            (
+                                call.ended_at - call.started_at
+                            ).total_seconds()
+                        ),
+                    )
+                    if call.started_at and call.ended_at
+                    else None
+                ),
+                "created_at": to_ist_iso(call.created_at),
+            }
+        )
+    return result
+
+
+@router.delete("/history/{call_id}")
+def delete_call_history_item(
+    call_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Hide a single terminal call record from the current user's call history."""
+    row = (
+        db.query(CallParticipant, Call)
+        .join(Call, Call.call_id == CallParticipant.call_id)
+        .filter(
+            CallParticipant.call_id == call_id,
+            CallParticipant.user_id == current_user.user_id,
+            CallParticipant.deleted_at.is_(None),
+            Call.company_id == scope.get("company_id"),
+        )
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Call history entry not found")
+    participant, call = row
+    if scope.get("branch_id") is not None and call.branch_id is not None and call.branch_id != scope.get("branch_id"):
+        raise HTTPException(status_code=403, detail="Call is outside your branch scope")
+    if call.status in ACTIVE_CALL_STATUSES:
+        raise HTTPException(status_code=400, detail="Cannot delete an active call from history")
+
+    participant.deleted_at = now_ist()
+    db.commit()
+    return {"message": "Call history item deleted", "call_id": call_id}
+
+
+@router.delete("/history")
+def delete_call_history_bulk(
+    payload: Optional[CallHistoryDeleteRequest] = Body(None),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Hide selected (or all terminal) call history records for the current user."""
+    query = (
+        db.query(CallParticipant)
+        .join(Call, Call.call_id == CallParticipant.call_id)
+        .filter(
+            CallParticipant.user_id == current_user.user_id,
+            CallParticipant.deleted_at.is_(None),
+            Call.company_id == scope.get("company_id"),
+            Call.status.in_(TERMINAL_CALL_STATUSES),
+        )
+    )
+    if scope.get("branch_id") is not None:
+        query = query.filter(
+            or_(
+                Call.branch_id == scope.get("branch_id"),
+                Call.branch_id.is_(None),
+            )
+        )
+    if payload and payload.call_ids:
+        query = query.filter(CallParticipant.call_id.in_(payload.call_ids))
+
+    rows = query.all()
+    deleted_time = now_ist()
+    for p in rows:
+        p.deleted_at = deleted_time
+    db.commit()
+    return {"message": "Call history deleted", "deleted_count": len(rows)}

@@ -11,7 +11,8 @@ from app.db.models.project_member import ProjectMember
 from app.db.models.user import User
 from app.dependencies import get_current_user, get_tenant_scope
 from app.enums import RoleEnum
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, to_ist_iso
+from app.services.meeting_reminder_service import normalize_meeting_datetime_ist
 from app.utils.tenant_scope import user_in_tenant_scope_clauses
 from app.schemas.meeting_schema import (
     MeetingOut,
@@ -61,11 +62,7 @@ def _project_in_scope_clause(scope: dict):
     return clauses
 
 def _normalize_for_compare(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt
-    return dt.astimezone().replace(tzinfo=None)
+    return normalize_meeting_datetime_ist(dt)
 
 
 def _validate_meeting_times(start_time, end_time) -> None:
@@ -220,6 +217,8 @@ def _serialize_meeting(db: Session, meeting: Meeting) -> MeetingOut:
         description=meeting.description,
         start_time=meeting.start_time,
         end_time=meeting.end_time,
+        reminder_minutes=meeting.reminder_minutes,
+        reminder_sent_at=meeting.reminder_sent_at,
         meeting_url=meeting.meeting_url,
         created_by_id=meeting.created_by_id,
         created_by_name=meeting.created_by.name if meeting.created_by else None,
@@ -261,11 +260,17 @@ def create_project_meeting(
             detail="Meeting description cannot be empty or whitespace only.",
         )
 
+    reminder_minutes = (
+        payload.reminder_minutes
+        if payload.reminder_minutes and payload.reminder_minutes > 0
+        else None
+    )
     meeting = Meeting(
         title=payload.title.strip(),
         description=payload.description.strip(),
-        start_time=payload.start_time,
-        end_time=payload.end_time,
+        start_time=_normalize_for_compare(payload.start_time),
+        end_time=_normalize_for_compare(payload.end_time),
+        reminder_minutes=reminder_minutes,
         meeting_url=str(payload.meeting_url),
         created_by_id=current_user.user_id,
         project_id=project_id,
@@ -298,8 +303,8 @@ def create_project_meeting(
 
     db.commit()
     db.refresh(meeting)
-    start_iso = meeting.start_time.isoformat() if meeting.start_time else ""
-    end_iso = meeting.end_time.isoformat() if meeting.end_time else ""
+    start_iso = to_ist_iso(meeting.start_time) or ""
+    end_iso = to_ist_iso(meeting.end_time) or ""
     create_meeting_notifications(
         db,
         meeting=meeting,
@@ -407,11 +412,21 @@ def update_project_meeting(
     effective_end_time = data.get("end_time", meeting.end_time)
     _validate_meeting_times(effective_start_time, effective_end_time)
 
+    old_start = meeting.start_time
+    old_reminder = meeting.reminder_minutes
+
     for field, value in data.items():
         if field == "meeting_url" and value is not None:
             setattr(meeting, field, str(value))
+        elif field in ("start_time", "end_time"):
+            setattr(meeting, field, _normalize_for_compare(value))
+        elif field == "reminder_minutes":
+            setattr(meeting, field, value if value and value > 0 else None)
         else:
             setattr(meeting, field, value)
+
+    if meeting.start_time != old_start or meeting.reminder_minutes != old_reminder:
+        meeting.reminder_sent_at = None
 
     if participant_ids is not None:
         db.query(MeetingParticipant).filter(MeetingParticipant.meeting_id == meeting.id).delete()
@@ -426,8 +441,8 @@ def update_project_meeting(
 
     db.commit()
     db.refresh(meeting)
-    start_iso = meeting.start_time.isoformat() if meeting.start_time else ""
-    end_iso = meeting.end_time.isoformat() if meeting.end_time else ""
+    start_iso = to_ist_iso(meeting.start_time) or ""
+    end_iso = to_ist_iso(meeting.end_time) or ""
     create_meeting_notifications(
         db,
         meeting=meeting,

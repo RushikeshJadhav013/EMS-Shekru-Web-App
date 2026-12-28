@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field, ConfigDict
+from app.utils.timezone import ISTDateTime
 
 
 class CallStartRequest(BaseModel):
@@ -14,8 +15,8 @@ class CallStartRequest(BaseModel):
 class CallParticipantResponse(BaseModel):
     user_id: int
     status: str
-    joined_at: Optional[datetime] = None
-    left_at: Optional[datetime] = None
+    joined_at: Optional[ISTDateTime] = None
+    left_at: Optional[ISTDateTime] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -27,9 +28,10 @@ class CallResponse(BaseModel):
     call_type: str
     status: str
     room_name: str
-    started_at: Optional[datetime] = None
-    ended_at: Optional[datetime] = None
-    created_at: datetime
+    started_at: Optional[ISTDateTime] = None
+    connected_at: Optional[ISTDateTime] = None
+    ended_at: Optional[ISTDateTime] = None
+    created_at: ISTDateTime
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -39,3 +41,22 @@ class CallTokenResponse(BaseModel):
     room_name: str
     livekit_url: str
     token: str
+    connected_at: Optional[ISTDateTime] = None
+
+
+class CallHistoryParticipantOut(BaseModel):
+    user_id: int
+    name: str
+    profile_photo: Optional[str] = None
+    status: str
+
+
+class CallHistoryDeleteRequest(BaseModel):
+    call_ids: Optional[List[int]] = None
+
+
+class ScreenShareResponse(BaseModel):
+    call_id: int
+    presenter_user_id: Optional[int] = None
+    is_sharing: bool
+    message: str

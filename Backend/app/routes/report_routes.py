@@ -4,12 +4,12 @@ Report Routes - Employee Performance and Department Metrics
 from fastapi import APIRouter, Depends, Query, HTTPException, status as http_status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import func, extract, or_
+from sqlalchemy import func, extract, or_, and_
 from datetime import datetime, timedelta, date
 from app.utils.timezone import now_ist
 from typing import Optional
 from typing import Optional, List, Set
-from app.utils.timezone import now_ist, get_date_bounds_ist, today_ist
+from app.utils.timezone import now_ist, get_date_bounds_ist, ist_start_of_day, today_ist
 import traceback
 import io
 import csv
@@ -100,7 +100,7 @@ def _validate_report_period(month: int, year: int) -> None:
             status_code=http_status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid year format: '{year}'. Year must be a valid 4-digit year (e.g., 2026).",
         )
-    now = datetime.now()
+    now = now_ist()
     if year > now.year or (year == now.year and month > now.month):
         raise HTTPException(
             status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -827,7 +827,7 @@ async def export_performance_report(
                 detail="Invalid year format. Dates must have a valid 4-digit year (e.g., 2026).",
             )
 
-        today = datetime.now().date()
+        today = today_ist()
         if start.date() > today or end.date() > today:
             raise HTTPException(
                 status_code=http_status.HTTP_400_BAD_REQUEST,
@@ -2032,7 +2032,20 @@ async def export_task_management_report(
             else:
                 query = query.filter(Task.created_at <= end)
         if status:
-            query = query.filter(Task.status == status)
+            if status == TaskStatus.OVERDUE.value:
+                today_start_ist = ist_start_of_day(today_ist())
+                query = query.filter(
+                    or_(
+                        Task.status == TaskStatus.OVERDUE.value,
+                        and_(
+                            Task.status.notin_([TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value]),
+                            Task.due_date.isnot(None),
+                            Task.due_date < today_start_ist,
+                        ),
+                    )
+                )
+            else:
+                query = query.filter(Task.status == status)
         
         tasks = query.order_by(Task.created_at.desc()).all()
         

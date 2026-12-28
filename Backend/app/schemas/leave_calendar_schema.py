@@ -1,7 +1,7 @@
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
 from datetime import date, datetime
-from app.utils.timezone import today_ist
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class CompanyHolidayCreate(BaseModel):
@@ -25,7 +25,7 @@ class CompanyHolidayOut(BaseModel):
     name: str
     description: Optional[str]
     is_recurring: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     class Config:
         from_attributes = True
@@ -85,7 +85,7 @@ class DeptWeekOffRuleOut(BaseModel):
     department: str
     days: List[str]
     is_active: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     class Config:
         from_attributes = True
@@ -119,7 +119,7 @@ class CompanyHolidayNotificationOut(BaseModel):
     title: str
     message: str
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     class Config:
         from_attributes = True

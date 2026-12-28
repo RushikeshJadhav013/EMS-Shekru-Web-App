@@ -8,6 +8,7 @@ from app.utils.leave_validation import (
     is_unpaid_leave,
     validate_leave_shape,
 )
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class LeaveBase(BaseModel):
@@ -61,7 +62,7 @@ class LeaveBase(BaseModel):
             return v
         if v < date(2000, 1, 1):
             raise ValueError('Start date cannot be before year 2000')
-        if v < date.today() - timedelta(days=30):
+        if v < today_ist() - timedelta(days=30):
             raise ValueError('Cannot apply for leave more than 30 days in the past')
         return v
 
@@ -219,7 +220,7 @@ class LeaveNotificationOut(BaseModel):
     title: constr(min_length=1, max_length=255) = Field(..., description="Notification title")
     message: constr(min_length=1, max_length=1000) = Field(..., description="Notification message")
     is_read: bool = Field(..., description="Read status")
-    created_at: datetime = Field(..., description="Creation timestamp")
+    created_at: ISTDateTime = Field(..., description="Creation timestamp")
 
     model_config = {"from_attributes": True}
 

@@ -1,4 +1,6 @@
-from fastapi import FastAPI, Request, HTTPException, APIRouter, Depends
+from fastapi import FastAPI, Request, Response, HTTPException, APIRouter, Depends
+from pydantic import BaseModel
+from app.utils.timezone import now_ist_aware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
@@ -13,6 +15,7 @@ from app.dependencies import get_tenant_scope
 from app.routes.livekit_webhook_routes import router as livekit_webhook_router
 import asyncio
 from app.services.call_reliability import cleanup_retry_loop
+from app.services.meeting_reminder_service import meeting_reminder_loop
 
 # Import models so SQLAlchemy knows about all tables before create_all
 from app.db.models import (  # noqa: F401
@@ -159,23 +162,26 @@ try:
             )
 
         # Check if 'project_id' exists on 'meetings' table; if not, add it
-        result = conn.execute(
-            text(
-                """
-                SELECT COUNT(*) AS cnt
-                FROM information_schema.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = 'meetings'
-                  AND COLUMN_NAME = 'project_id'
-                """
+        for col_name, col_ddl in (
+            ("project_id", "ALTER TABLE meetings ADD COLUMN project_id INT NULL"),
+            ("reminder_minutes", "ALTER TABLE meetings ADD COLUMN reminder_minutes INT NULL"),
+            ("reminder_sent_at", "ALTER TABLE meetings ADD COLUMN reminder_sent_at DATETIME NULL"),
+        ):
+            result = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = 'meetings'
+                      AND COLUMN_NAME = :col
+                    """
+                ),
+                {"col": col_name},
             )
-        )
-        row = result.first()
-        has_project_id = bool(row[0] if row else 0)
-        if not has_project_id:
-            conn.execute(
-                text("ALTER TABLE meetings ADD COLUMN project_id INT NULL")
-            )
+            row = result.first()
+            if not bool(row[0] if row else 0):
+                conn.execute(text(col_ddl))
 
         # Check if 'company_slug' exists on 'companies' table; if not, add it
         result = conn.execute(
@@ -215,6 +221,26 @@ try:
                     """
                 ),
                 {"col": col_name},
+            )
+            col_row = col_result.first()
+            if not bool(col_row[0] if col_row else 0):
+                conn.execute(text(col_ddl))
+
+        for table_name, col_name, col_ddl in (
+            ("calls", "presenter_user_id", "ALTER TABLE calls ADD COLUMN presenter_user_id INT NULL"),
+            ("call_participants", "deleted_at", "ALTER TABLE call_participants ADD COLUMN deleted_at DATETIME NULL"),
+        ):
+            col_result = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = :tbl
+                      AND COLUMN_NAME = :col
+                    """
+                ),
+                {"tbl": table_name, "col": col_name},
             )
             col_row = col_result.first()
             if not bool(col_row[0] if col_row else 0):
@@ -289,12 +315,14 @@ def create_initial_super_admin():
 
 _call_timeout_recovery_task = None
 _call_cleanup_retry_task = None
+_meeting_reminder_task = None
 
 
 @app.on_event("startup")
 async def start_call_background_workers():
     global _call_timeout_recovery_task
     global _call_cleanup_retry_task
+    global _meeting_reminder_task
 
     # Call timeout recovery worker
     if (
@@ -314,18 +342,30 @@ async def start_call_background_workers():
             cleanup_retry_loop()
         )
 
+    # Meeting reminder scheduler worker
+    if (
+        _meeting_reminder_task is None
+        or _meeting_reminder_task.done()
+    ):
+        _meeting_reminder_task = asyncio.create_task(
+            meeting_reminder_loop()
+        )
+
     print("✅ Call timeout recovery worker started")
     print("✅ LiveKit cleanup retry worker started")
+    print("✅ Meeting reminder scheduler started")
 
 
 @app.on_event("shutdown")
 async def stop_call_background_workers():
     global _call_timeout_recovery_task
     global _call_cleanup_retry_task
+    global _meeting_reminder_task
 
     tasks = [
         _call_timeout_recovery_task,
         _call_cleanup_retry_task,
+        _meeting_reminder_task,
     ]
 
     for task in tasks:
@@ -341,9 +381,11 @@ async def stop_call_background_workers():
 
     _call_timeout_recovery_task = None
     _call_cleanup_retry_task = None
+    _meeting_reminder_task = None
 
     print("✅ Call timeout recovery worker stopped")
     print("✅ LiveKit cleanup retry worker stopped")
+    print("✅ Meeting reminder scheduler stopped")
 
     
 # ✅ Serve static files (profile photos, selfies, etc.)
@@ -515,3 +557,25 @@ async def test_task_notifications_cors():
 async def test_shift_notifications_cors():
     """Preflight handler for shift notifications"""
     return {"message": "CORS preflight successful for shift notifications"}
+
+
+class ServerTimeResponse(BaseModel):
+    server_time: str
+    timezone: str
+    offset: str
+
+
+@app.get(
+    "/server-time",
+    response_model=ServerTimeResponse,
+    tags=["Time"],
+    summary="Get authoritative server time in IST",
+)
+async def get_server_time(response: Response):
+    """Return current server time in Asia/Kolkata (+05:30) without caching."""
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "server_time": now_ist_aware().isoformat(timespec="seconds"),
+        "timezone": "Asia/Kolkata",
+        "offset": "+05:30",
+    }

@@ -95,6 +95,16 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+    attendance_notifications = relationship(
+        "AttendanceNotification",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    hiring_notifications = relationship(
+        "HiringNotification",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
     # Chat-related relationships
     created_chat_sessions = relationship(

@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Optional, Literal
 
 from pydantic import BaseModel, Field
+from app.utils.timezone import ISTDateTime
 
 
 class ProjectMemberAdd(BaseModel):
@@ -19,7 +20,7 @@ class ProjectMemberOut(BaseModel):
     user_role: str
     project_role: str
     is_active: bool
-    added_at: datetime
+    added_at: ISTDateTime
 
     model_config = {"from_attributes": True}
 

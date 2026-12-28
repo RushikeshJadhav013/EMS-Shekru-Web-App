@@ -6,6 +6,7 @@ import re
 from typing import Optional, Literal
 from datetime import datetime
 from enum import Enum
+from app.utils.timezone import ISTDateTime
 import re
 
 
@@ -358,8 +359,8 @@ class EmployeeSalaryOut(BaseModel):
     working_days_per_month: int
     payment_mode: str
     is_active: bool
-    created_at: datetime
-    updated_at: Optional[datetime]
+    created_at: ISTDateTime
+    updated_at: Optional[ISTDateTime]
     
     # Computed fields
     total_earnings_annual: float
@@ -403,16 +404,16 @@ class SalaryHistoryOut(BaseModel):
     working_days_per_month: Optional[int] = None
     payment_mode: Optional[str] = None
     is_active: Optional[bool] = None
-    source_created_at: Optional[datetime] = None
-    source_updated_at: Optional[datetime] = None
-    effective_from: Optional[datetime] = None
-    effective_to: datetime
+    source_created_at: Optional[ISTDateTime] = None
+    source_updated_at: Optional[ISTDateTime] = None
+    effective_from: Optional[ISTDateTime] = None
+    effective_to: ISTDateTime
     change_type: str
     reason: Optional[str] = None
     changed_by: Optional[int] = None
     changed_by_name: Optional[str] = None
     changed_by_role: Optional[str] = None
-    created_at: datetime
+    created_at: ISTDateTime
 
     class Config:
         from_attributes = True
@@ -447,9 +448,9 @@ class SalarySlipHistoryOut(BaseModel):
     manual_leave_days: Optional[float] = 0.0
     manual_leave_amount: Optional[float] = 0.0
     generated_by: Optional[int] = None
-    generated_at: Optional[datetime] = None
+    generated_at: Optional[ISTDateTime] = None
     email_sent: Optional[bool] = False
-    email_sent_at: Optional[datetime] = None
+    email_sent_at: Optional[ISTDateTime] = None
 
     class Config:
         from_attributes = True
@@ -552,7 +553,7 @@ class SalaryIncrementOut(BaseModel):
     new_ctc_annual: Optional[float]
     increment_percentage: Optional[float]
     
-    effective_date: datetime
+    effective_date: ISTDateTime
     effective_month: Optional[int] = None
     effective_year: Optional[int] = None
     reason: Optional[str]
@@ -562,8 +563,8 @@ class SalaryIncrementOut(BaseModel):
     previous_components: Optional[dict] = None
     new_components: Optional[dict] = None
     letter_sent: bool
-    letter_sent_at: Optional[datetime]
-    created_at: datetime
+    letter_sent_at: Optional[ISTDateTime]
+    created_at: ISTDateTime
     
     class Config:
         from_attributes = True
@@ -612,7 +613,7 @@ class SalaryNotificationOut(BaseModel):
     title: str
     message: str
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     class Config:
         from_attributes = True

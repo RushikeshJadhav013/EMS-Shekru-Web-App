@@ -2,6 +2,7 @@ import json
 import csv
 
 from datetime import datetime, date, timedelta
+from app.utils.timezone import today_ist, ist_start_of_day, to_ist_iso
 from io import BytesIO, StringIO
 from typing import Optional, Literal
 from xml.sax.saxutils import escape
@@ -9,7 +10,7 @@ from xml.sax.saxutils import escape
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, aliased, joinedload
 
 from reportlab.lib import colors
@@ -475,7 +476,20 @@ def _get_admin_export_tasks(
     )
 
     if status_filter:
-        q = q.filter(Task.status == status_filter)
+        if status_filter == "Overdue":
+            today_start_ist = ist_start_of_day(today_ist())
+            q = q.filter(
+                or_(
+                    Task.status == "Overdue",
+                    and_(
+                        Task.status.notin_(["Completed", "Cancelled"]),
+                        Task.due_date.isnot(None),
+                        Task.due_date < today_start_ist,
+                    ),
+                )
+            )
+        else:
+            q = q.filter(Task.status == status_filter)
 
     if priority:
         q = q.filter(Task.priority == priority)
@@ -1480,7 +1494,7 @@ def get_deadline_warnings(
     if current_user.user_id != user_id and current_user.role not in [RoleEnum.ADMIN, RoleEnum.HR, RoleEnum.MANAGER]:
         raise HTTPException(status_code=403, detail="Not authorized to view this user's tasks")
     
-    today = date.today()
+    today = today_ist()
     three_days_from_now = today + timedelta(days=3)
     
     if _get_user_in_scope(db, int(user_id), scope) is None:
@@ -1519,7 +1533,7 @@ def get_deadline_warnings(
             warnings.append({
                 "task_id": task.task_id,
                 "title": task.title,
-                "due_date": task.due_date.isoformat(),
+                "due_date": to_ist_iso(task.due_date),
                 "status": task.status,
                 "priority": task.priority,
                 "warning_type": warning_type,
