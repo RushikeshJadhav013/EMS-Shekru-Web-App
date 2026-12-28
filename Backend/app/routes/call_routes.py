@@ -1797,13 +1797,29 @@ async def start_screen_share(
     if participant.status not in allowed_statuses:
         raise HTTPException(status_code=403, detail="Join or accept the call before sharing your screen")
 
-    if call.presenter_user_id is not None and int(call.presenter_user_id) != int(current_user.user_id):
+    # Atomic conditional update so simultaneous start requests serialize cleanly at the DB row level.
+    updated_rows = (
+        db.query(Call)
+        .filter(
+            Call.call_id == call_id,
+            Call.status.in_(ACTIVE_CALL_STATUSES),
+            or_(
+                Call.presenter_user_id.is_(None),
+                Call.presenter_user_id == int(current_user.user_id),
+            ),
+        )
+        .update(
+            {"presenter_user_id": int(current_user.user_id)},
+            synchronize_session=False,
+        )
+    )
+    if updated_rows == 0:
+        db.rollback()
         raise HTTPException(
             status_code=409,
             detail="Another participant is already sharing their screen",
         )
 
-    call.presenter_user_id = current_user.user_id
     participant_ids = _get_call_participant_ids(db, call_id)
     db.commit()
 
