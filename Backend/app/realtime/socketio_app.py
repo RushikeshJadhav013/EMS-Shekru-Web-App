@@ -6,6 +6,7 @@ JWT in handshake auth matches REST: Authorization: Bearer <token> semantics.
 Uses AsyncServer with async_mode='asgi'.
 """
 
+import asyncio
 import socketio
 from jose import jwt, JWTError
 from sqlalchemy import func
@@ -306,6 +307,27 @@ async def emit_chat_new_message(
 ) -> None:
     room = _chat_room(chat_type, chat_id)
     await sio.emit("chat:new_message", msg, room=room)
+
+
+async def emit_chat_user_notification(
+    recipient_ids: list[int],
+    notification_payload: dict,
+) -> None:
+    """Deliver background incoming message notifications directly to each recipient's personal user room."""
+    unique_ids = sorted({int(uid) for uid in recipient_ids if uid is not None})
+    if not unique_ids:
+        return
+    await asyncio.gather(
+        *(
+            sio.emit(
+                "chat:notification",
+                notification_payload,
+                room=_user_room(uid),
+            )
+            for uid in unique_ids
+        ),
+        return_exceptions=True,
+    )
 
 
 async def emit_chat_typing(

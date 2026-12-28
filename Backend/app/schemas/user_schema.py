@@ -317,14 +317,54 @@ class UserCreate(UserBase):
 #             return normalized
 #         return v
 
-class UserOut(UserBase):
+class UserOut(BaseModel):
+    """Permissive response schema so legacy DB rows never crash directory serialization with HTTP 500."""
     user_id: int
     employee_id: str
+    name: str
+    email: str
+    department: Optional[str] = None
+    designation: Optional[str] = None
+    phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
+    address: Optional[str] = None
+    role: Optional[RoleEnum] = RoleEnum.EMPLOYEE
+    gender: Optional[str] = None
+    resignation_date: Optional[ISTDateTime] = None
+    joining_date: Optional[ISTDateTime] = None
+    pan_card: Optional[str] = None
+    aadhar_card: Optional[str] = None
+    shift_type: Optional[str] = None
+    employee_type: Optional[str] = None
+    manager_id: Optional[int] = None
     is_active: bool
     profile_photo: Optional[str] = None
-    created_at: ISTDateTime
+    created_at: Optional[ISTDateTime] = None
     company_id: Optional[int] = None
     branch_id: Optional[int] = None
+
+    @field_validator('gender', mode='before')
+    @classmethod
+    def safe_normalize_gender(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, str):
+            normalized = v.strip().lower()
+            if normalized in ['male', 'm']:
+                return 'male'
+            if normalized in ['female', 'f']:
+                return 'female'
+            if normalized in ['other', 'o']:
+                return 'other'
+            return normalized or None
+        return str(v).strip().lower() or None
+
+    @field_validator('shift_type', mode='before')
+    @classmethod
+    def safe_normalize_shift_type(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().lower() or None
 
     model_config = {"from_attributes": True}
 
