@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import List, Optional
 
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
+from app.utils.timezone import ISTDateTime
 
 
 class MeetingBase(BaseModel):
@@ -9,6 +10,12 @@ class MeetingBase(BaseModel):
     description: Optional[str] = Field(None, max_length=2000, description="Meeting description")
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
+    reminder_minutes: Optional[int] = Field(
+        None,
+        ge=0,
+        le=10080,
+        description="Reminder lead time in minutes before start_time (0 or null disables reminder)",
+    )
     meeting_url: AnyHttpUrl
 
     @field_validator("title")
@@ -96,6 +103,7 @@ class MeetingUpdate(BaseModel):
     description: Optional[str] = Field(None, min_length=1, max_length=2000)
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
+    reminder_minutes: Optional[int] = Field(None, ge=0, le=10080)
     meeting_url: Optional[AnyHttpUrl] = None
     participant_ids: Optional[List[int]] = None
 
@@ -158,12 +166,14 @@ class MeetingOut(BaseModel):
     id: int
     title: str
     description: Optional[str] = None
-    start_time: Optional[datetime] = None
-    end_time: Optional[datetime] = None
+    start_time: Optional[ISTDateTime] = None
+    end_time: Optional[ISTDateTime] = None
+    reminder_minutes: Optional[int] = None
+    reminder_sent_at: Optional[ISTDateTime] = None
     meeting_url: str
     created_by_id: int
     created_by_name: Optional[str] = None
-    created_at: Optional[datetime] = None
+    created_at: Optional[ISTDateTime] = None
     participants: List[MeetingParticipantOut] = []
 
     model_config = {"from_attributes": True}
@@ -177,7 +187,7 @@ class MeetingNotificationOut(BaseModel):
     title: str = Field(..., min_length=1, max_length=255)
     message: str = Field(..., min_length=1, max_length=1000)
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     model_config = {"from_attributes": True}
 

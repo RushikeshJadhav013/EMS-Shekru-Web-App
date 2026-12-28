@@ -1,4 +1,5 @@
 from datetime import datetime
+from app.utils.timezone import ISTDateTime
 import re
 from pydantic import BaseModel, EmailStr, validator
 
@@ -144,9 +145,9 @@ class CompanyOut(BaseModel):
     company_logo: str | None = None
     status: bool = True
     is_deleted: bool
-    created_at: datetime | None = None
+    created_at: ISTDateTime | None = None
     created_by: int | None = None
-    updated_at: datetime | None = None
+    updated_at: ISTDateTime | None = None
     updated_by: int | None = None
 
     class Config:

@@ -2,6 +2,7 @@ from datetime import date, datetime
 from typing import Optional, Literal
 
 from pydantic import BaseModel, Field, constr, field_validator, model_validator
+from app.utils.timezone import ISTDateTime
 
 ProjectStatusLiteral = Literal["planned", "in_progress", "completed", "archived", "cancelled"]
 MIN_PROJECT_DATE = date(1900, 1, 1)
@@ -61,8 +62,8 @@ class ProjectOut(ProjectBase):
     person_in_charge_id: Optional[int] = Field(None, gt=0)
     person_in_charge_name: Optional[str] = None
     created_by: Optional[int] = Field(None, gt=0)
-    created_at: datetime
-    updated_at: Optional[datetime] = None
+    created_at: ISTDateTime
+    updated_at: Optional[ISTDateTime] = None
 
     # Denormalized counts
     member_count: Optional[int] = None
@@ -91,7 +92,7 @@ class ProjectNotificationOut(BaseModel):
     title: constr(min_length=1, max_length=255)
     message: constr(min_length=1, max_length=1000)
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     model_config = {"from_attributes": True}
 

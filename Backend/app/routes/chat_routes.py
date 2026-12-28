@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import os
 import re
@@ -185,6 +185,7 @@ def _message_to_dict(m: ChatMessage) -> dict:
     # in `timestamp` for backwards compatibility.
     time_ist = ""
     timestamp_epoch = 0.0
+    timestamp_ist_iso = ""
     try:
         if isinstance(m.timestamp, (int, float)):
             # Backward compatibility if any old rows still have float timestamps
@@ -199,16 +200,19 @@ def _message_to_dict(m: ChatMessage) -> dict:
 
         ts_ist = ts_utc.astimezone(ZoneInfo("Asia/Kolkata"))
         time_ist = ts_ist.strftime("%H:%M:%S")
+        timestamp_ist_iso = ts_ist.isoformat()
         timestamp_epoch = ts_utc.timestamp()
     except Exception:
         time_ist = ""
         timestamp_epoch = 0.0
+        timestamp_ist_iso = ""
 
     d = {
         "id": m.msg_id,
         "sender_id": m.sender_id,
         "content": m.content or "",
         "timestamp": timestamp_epoch,
+        "timestamp_ist": timestamp_ist_iso or None,
         "read_by": list(m.read_by) if m.read_by is not None else [],
         "time_ist": time_ist,
     }
@@ -668,7 +672,7 @@ async def send_message(
     with SessionLocal() as db:
         _assert_chat_member_in_scope(db, chat_id=chat_id, current=current, scope=scope)
         msg_id = str(uuid.uuid4())
-        ts = datetime.utcnow()  # UTC naive datetime
+        ts = datetime.now(timezone.utc).replace(tzinfo=None)  # UTC naive datetime
         row = ChatMessage(
             msg_id=msg_id,
             chat_id=chat_id,
@@ -725,7 +729,7 @@ async def send_message_with_file(
             document=file,
         )
         msg_id = str(uuid.uuid4())
-        ts = datetime.utcnow()  # UTC naive datetime
+        ts = datetime.now(timezone.utc).replace(tzinfo=None)  # UTC naive datetime
         row = ChatMessage(
             msg_id=msg_id,
             chat_id=chat_id,
@@ -1019,7 +1023,7 @@ async def edit_message(
         )
         if not msg:
             raise HTTPException(404, "Message not found")
-        now_ts = datetime.utcnow()
+        now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
         if msg.sender_id != current.user_id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only edit your own messages")
         if (now_ts - msg.timestamp).total_seconds() > 120:
@@ -1052,7 +1056,7 @@ async def delete_message(
         )
         if not msg:
             raise HTTPException(404, "Message not found")
-        now_ts = datetime.utcnow()
+        now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
         if msg.sender_id != current.user_id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only delete your own messages")
         if (now_ts - msg.timestamp).total_seconds() > 300:

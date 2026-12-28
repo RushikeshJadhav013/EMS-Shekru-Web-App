@@ -5,9 +5,10 @@ from sqlalchemy import func, and_, case, or_
 from datetime import datetime, timedelta, time, date
 from app.db.database import get_db
 from app.db.models.attendance import Attendance
+from app.db.models.notification import AttendanceNotification
 from app.db.models.user import User
 from app.db.models.office_timing import OfficeTiming
-from app.schemas.attendance_schema import AttendanceOut, LocationData
+from app.schemas.attendance_schema import AttendanceOut, AttendanceNotificationOut, LocationData
 from fastapi.responses import StreamingResponse, JSONResponse
 from app.dependencies import get_current_user, require_roles, get_tenant_scope
 from app.enums import RoleEnum
@@ -23,7 +24,7 @@ import logging
 import json
 from ..utils.geolocation import location_service
 from app.schemas.office_timing_schema import OfficeTimingOut, OfficeTimingCreate
-from app.utils.timezone import now_ist, get_today_bounds_ist, get_date_bounds_ist
+from app.utils.timezone import now_ist, today_ist, ensure_ist_aware, to_ist_iso, get_today_bounds_ist, get_date_bounds_ist
 from app.crud.attendance_grid_export import export_monthly_grid_pdf, export_monthly_grid_csv
 from app.utils.department_utils import department_tokens_lower, department_token_regex_pattern
 from app.services.office_timing_service import (
@@ -615,8 +616,8 @@ def _prepare_attendance_payload(attendance: Attendance) -> Dict[str, Any]:
         "employee_id": getattr(attendance, "employee_id", None),
         "name": getattr(attendance, "name", None),
         "department": getattr(attendance, "department", None),
-        "check_in": attendance.check_in,
-        "check_out": attendance.check_out,
+        "check_in": ensure_ist_aware(attendance.check_in),
+        "check_out": ensure_ist_aware(attendance.check_out),
         "total_hours": total_hours_value,
         "total_hours_formatted": _format_hours_to_hhmm(total_hours_value or 0),
         # "totalHoursFormatted": _format_hours_to_hhmm(total_hours_value or 0),
@@ -1486,6 +1487,22 @@ async def employee_check_in_json(
             )
             db.add(online_status)
             db.commit()
+
+        try:
+            db.add(
+                AttendanceNotification(
+                    user_id=payload.user_id,
+                    attendance_id=attendance.attendance_id,
+                    notification_type="attendance_check_in",
+                    title="Checked In",
+                    message=f"Checked in at {to_ist_iso(attendance.check_in)}.",
+                    is_read=False,
+                    created_at=now_ist(),
+                )
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
         
         return _prepare_attendance_payload(attendance)
     except HTTPException:
@@ -1538,7 +1555,7 @@ async def employee_check_in_json(
 #         from app.enums import TaskStatus
 #         from datetime import date
         
-#         today = date.today()
+#         today = today_ist()
 #         overdue_tasks = db.query(Task).filter(
 #             Task.assigned_to == user_id,
 #             Task.status.in_([TaskStatus.PENDING, TaskStatus.IN_PROGRESS]),
@@ -1700,7 +1717,7 @@ async def employee_check_out_json(
         from app.enums import TaskStatus
         from datetime import date
         
-        today = date.today()
+        today = today_ist()
         assignee = db.query(User).filter(User.user_id == payload.user_id).first()
         overdue_q = db.query(Task).filter(
             Task.assigned_to == payload.user_id,
@@ -1811,6 +1828,21 @@ async def employee_check_out_json(
         
         db.commit()
         db.refresh(attendance)
+        try:
+            db.add(
+                AttendanceNotification(
+                    user_id=payload.user_id,
+                    attendance_id=attendance.attendance_id,
+                    notification_type="attendance_check_out",
+                    title="Checked Out",
+                    message=f"Checked out at {to_ist_iso(attendance.check_out)}.",
+                    is_read=False,
+                    created_at=now_ist(),
+                )
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
         return _prepare_attendance_payload(attendance)
     except HTTPException:
         raise
@@ -2341,10 +2373,10 @@ def get_all_attendance_history(
         )
         check_in_value = payload.get("check_in")
         if isinstance(check_in_value, datetime):
-            payload["check_in"] = check_in_value.isoformat()
+            payload["check_in"] = to_ist_iso(check_in_value)
         check_out_value = payload.get("check_out")
         if isinstance(check_out_value, datetime):
-            payload["check_out"] = check_out_value.isoformat()
+            payload["check_out"] = to_ist_iso(check_out_value)
 
         timing = resolve_office_timing(
             db,
@@ -2584,7 +2616,7 @@ def update_online_status(
     return {
         "message": f"Status updated to {'online' if payload.is_online else 'offline'}",
         "status_id": status_log.id,
-        "timestamp": status_log.timestamp.isoformat(),
+        "timestamp": to_ist_iso(status_log.timestamp),
         "is_online": status_log.is_online
     }
 
@@ -2644,7 +2676,7 @@ def get_online_status_history(
                 "id": log.id,
                 "is_online": log.is_online,
                 "reason": log.reason,
-                "timestamp": log.timestamp.isoformat()
+                "timestamp": to_ist_iso(log.timestamp)
             }
             for log in status_logs
         ]
@@ -2714,8 +2746,8 @@ def get_all_current_online_status(
         status_map[attendance.user_id] = {
             "is_online": is_online,
             "attendance_id": attendance.attendance_id,
-            "check_in": attendance.check_in.isoformat(),
-            "last_status_change": latest_status.timestamp.isoformat() if latest_status else attendance.check_in.isoformat()
+            "check_in": to_ist_iso(attendance.check_in),
+            "last_status_change": to_ist_iso(latest_status.timestamp) if latest_status else to_ist_iso(attendance.check_in)
         }
     
     return status_map
@@ -2777,7 +2809,7 @@ def get_user_current_online_status(
             "is_checked_in": True,
             "is_online": False,
             "checked_out": True,
-            "check_out_time": attendance.check_out.isoformat()
+            "check_out_time": to_ist_iso(attendance.check_out)
         }
     
     # Get latest status for today
@@ -2793,8 +2825,8 @@ def get_user_current_online_status(
         "is_checked_in": True,
         "is_online": is_online,
         "attendance_id": attendance.attendance_id,
-        "check_in": attendance.check_in.isoformat(),
-        "last_status_change": latest_status.timestamp.isoformat() if latest_status else attendance.check_in.isoformat()
+        "check_in": to_ist_iso(attendance.check_in),
+        "last_status_change": to_ist_iso(latest_status.timestamp) if latest_status else to_ist_iso(attendance.check_in)
     }
 
 
@@ -3029,8 +3061,8 @@ def working_hours_summary(
             {
                 "attendance_id": att.attendance_id,
                 "date": day_key,
-                "check_in": att.check_in.isoformat(),
-                "check_out": att.check_out.isoformat() if att.check_out else None,
+                "check_in": to_ist_iso(att.check_in),
+                "check_out": to_ist_iso(att.check_out),
                 "working_hours": round(online_s / 3600, 2),
                 "working_seconds": int(online_s),
                 "offline_hours": round(offline_s / 3600, 2),
@@ -3044,8 +3076,8 @@ def working_hours_summary(
     return {
         "user_id": target_user_id,
         "period": period,
-        "range_start": start_dt.isoformat(),
-        "range_end": end_dt.isoformat(),
+        "range_start": to_ist_iso(start_dt),
+        "range_end": to_ist_iso(end_dt),
         "total_working_hours": round(total_online_seconds / 3600, 2),
         "total_working_seconds": int(total_online_seconds),
         "total_offline_hours": round(total_offline_seconds / 3600, 2),
@@ -3169,8 +3201,8 @@ def calculate_working_hours(
             "total_offline_seconds": int(total_offline_seconds),
             "offline_hours": round(offline_hours, 2),
             "is_currently_online": current_status,
-            "check_in": attendance.check_in.isoformat(),
-            "check_out": attendance.check_out.isoformat() if attendance.check_out else None
+            "check_in": to_ist_iso(attendance.check_in),
+            "check_out": to_ist_iso(attendance.check_out)
         }
         
     except HTTPException:
@@ -3301,3 +3333,45 @@ def download_monthly_grid_csv(
         media_type="text/csv",
         headers={"Content-Disposition": f"attachment; filename={filename}"}
     )
+
+
+@router.get("/notifications", response_model=List[AttendanceNotificationOut])
+def get_attendance_notifications(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    """Get attendance notifications for the current user."""
+    return (
+        db.query(AttendanceNotification)
+        .filter(AttendanceNotification.user_id == current_user.user_id)
+        .order_by(AttendanceNotification.created_at.desc())
+        .all()
+    )
+
+
+@router.put("/notifications/{notification_id}/read", response_model=AttendanceNotificationOut)
+def mark_attendance_notification_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    """Mark an attendance notification as read."""
+    notification = (
+        db.query(AttendanceNotification)
+        .filter(
+            AttendanceNotification.notification_id == notification_id,
+            AttendanceNotification.user_id == current_user.user_id,
+        )
+        .first()
+    )
+    if not notification:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attendance notification not found",
+        )
+    notification.is_read = True
+    db.commit()
+    db.refresh(notification)
+    return notification

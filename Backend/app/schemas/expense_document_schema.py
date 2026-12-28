@@ -2,6 +2,7 @@
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
+from app.utils.timezone import ISTDateTime
 
 
 class ExpenseDocumentCreate(BaseModel):
@@ -16,6 +17,6 @@ class ExpenseDocumentResponse(BaseModel):
     document_name: str
     document_type: str | None = None
     uploaded_by: int | None = None
-    uploaded_at: datetime
+    uploaded_at: ISTDateTime
 
     model_config = ConfigDict(from_attributes=True)

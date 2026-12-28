@@ -1,7 +1,8 @@
-from pydantic import BaseModel, Field, field_validator, constr
+from pydantic import BaseModel, Field, field_validator, constr, computed_field
 from datetime import datetime, date, timedelta
 from typing import Optional, Literal, List
 from app.enums import RoleEnum
+from app.utils.timezone import ISTDateTime, today_ist
 
 class TaskBase(BaseModel):
     title: constr(min_length=3, max_length=255, strip_whitespace=True) = Field(..., description="Task title (3-255 characters)")
@@ -27,7 +28,7 @@ class TaskBase(BaseModel):
     def validate_due_date(cls, v: Optional[date]) -> Optional[date]:
         """Validate due date is reasonable"""
         if v is not None:
-            today = date.today()
+            today = today_ist()
             if v < today:
                 raise ValueError('Due date cannot be in the past. Please select today or a future date.')
             if v > today + timedelta(days=3650):  # 10 years
@@ -68,16 +69,27 @@ class TaskOut(BaseModel):
     priority: Optional[Literal['Low', 'Medium', 'High', 'Urgent']] = Field("Medium", description="Task priority")
     assigned_to: int = Field(..., gt=0, description="Assigned to user ID")
     assigned_by: int = Field(..., gt=0, description="Assigned by user ID")
-    created_at: Optional[datetime] = Field(None, description="Creation timestamp")
+    created_at: Optional[ISTDateTime] = Field(None, description="Creation timestamp")
     last_passed_by: Optional[int] = Field(None, gt=0, description="Last user who passed the task")
     last_passed_to: Optional[int] = Field(None, gt=0, description="Last user task was passed to")
     last_pass_note: Optional[constr(max_length=500)] = Field(None, description="Note from last pass")
-    last_passed_at: Optional[datetime] = Field(None, description="Timestamp of last pass")
+    last_passed_at: Optional[ISTDateTime] = Field(None, description="Timestamp of last pass")
     assigned_to_name: Optional[str] = Field(None, description="Name of the assignee")
     assigned_by_name: Optional[str] = Field(None, description="Name of the task creator")
     assigned_by_role: Optional[RoleEnum] = Field(None, description="Role of the user who assigned the task")
     assigned_to_role: Optional[RoleEnum] = Field(None, description="Role of the user who is assigned the task")
     project_id: Optional[int] = Field(None, description="Project ID this task belongs to")
+
+    @computed_field
+    @property
+    def is_overdue(self) -> bool:
+        """Authoritative server-side overdue check using IST business date."""
+        if self.due_date is None:
+            return False
+        status_val = self.status.value if hasattr(self.status, "value") else str(self.status or "")
+        if status_val in ("Completed", "Cancelled"):
+            return False
+        return self.due_date < today_ist()
 
     model_config = {"from_attributes": True}
 
@@ -126,7 +138,7 @@ class TaskUpdate(BaseModel):
     def validate_due_date(cls, v: Optional[date]) -> Optional[date]:
         """Validate due date is reasonable"""
         if v is not None:
-            today = date.today()
+            today = today_ist()
             if v < today:
                 raise ValueError('Due date cannot be in the past. Please select today or a future date.')
             if v > today + timedelta(days=3650):  # 10 years
@@ -157,7 +169,7 @@ class TaskBulkUpdateFields(BaseModel):
     @classmethod
     def validate_due_date(cls, v: Optional[date]) -> Optional[date]:
         if v is not None:
-            today = date.today()
+            today = today_ist()
             if v < today:
                 raise ValueError('Due date cannot be in the past. Please select today or a future date.')
             if v > today + timedelta(days=3650):
@@ -192,7 +204,7 @@ class TaskHistoryOut(BaseModel):
     user_id: int = Field(..., gt=0, description="User ID who performed action")
     action: constr(min_length=1, max_length=100) = Field(..., description="Action performed")
     details: Optional[dict] = Field(None, description="Additional details")
-    created_at: datetime = Field(..., description="Action timestamp")
+    created_at: ISTDateTime = Field(..., description="Action timestamp")
 
     model_config = {"from_attributes": True}
 
@@ -206,7 +218,7 @@ class TaskNotificationOut(BaseModel):
     message: constr(min_length=1, max_length=1000) = Field(..., description="Notification message")
     pass_details: Optional[dict] = Field(None, description="Task pass details")
     is_read: bool = Field(..., description="Read status")
-    created_at: datetime = Field(..., description="Creation timestamp")
+    created_at: ISTDateTime = Field(..., description="Creation timestamp")
 
     model_config = {"from_attributes": True}
 

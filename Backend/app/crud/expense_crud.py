@@ -10,6 +10,7 @@ from app.db.models.expense import Expense
 from app.db.models.vendor import Vendor
 from app.db.models.user import User
 from app.enums import ExpenseCategoryEnum
+from app.utils.timezone import now_ist, today_ist
 
 EXPENSE_CATEGORIES = [
     category.value for category in ExpenseCategoryEnum
@@ -77,7 +78,7 @@ def validate_expense_date(expense_date: datetime) -> bool:
     if not isinstance(expense_date, datetime):
         return False
 
-    return expense_date.date() <= date.today()
+    return expense_date.date() <= today_ist()
 
 def validate_text_fields(data: dict) -> bool:
     for field in TEXT_FIELDS:
@@ -396,7 +397,7 @@ def approve_expense(
     expense.status = "Approved"
     expense.approved_amount = final_amount
     expense.approved_by = approved_by
-    expense.approved_at = datetime.utcnow()
+    expense.approved_at = now_ist()
     expense.rejection_reason = None
 
     try:
@@ -481,7 +482,7 @@ def pay_expense(
     expense.payment_status = "Paid"
 
     expense.status = "Closed"
-    expense.closed_at = datetime.utcnow()
+    expense.closed_at = now_ist()
 
     try:
         db.commit()

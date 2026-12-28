@@ -1,6 +1,7 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator, constr, ValidationInfo
 from typing import Optional, List, Literal, Union
 from datetime import datetime, date, timedelta, timezone
+from app.utils.timezone import ISTDateTime, today_ist
 import re
 from pydantic import HttpUrl, StrictInt
 
@@ -69,9 +70,10 @@ class VacancyBase(BaseModel):
         if info.context and info.context.get("skip_closing_date_validation"):
             return v
         if v is not None:
-            if v.date() < date.today():
+            today = today_ist()
+            if v.date() < today:
                 raise ValueError('Closing date cannot be in the past')
-            if v.date() > date.today() + timedelta(days=365):
+            if v.date() > today + timedelta(days=365):
                 raise ValueError('Closing date cannot be more than 1 year in the future')
         return v
 
@@ -101,7 +103,7 @@ class VacancyUpdate(BaseModel):
     @field_validator('closing_date')
     @classmethod
     def validate_closing_date(cls, v: Optional[datetime]) -> Optional[datetime]:
-        if v is not None and v.date() < date.today():
+        if v is not None and v.date() < today_ist():
             raise ValueError('Closing date cannot be in the past.')
         return v
 
@@ -149,11 +151,11 @@ class VacancyOut(BaseModel):
     experience_required: Optional[str] = None
     salary_range: Optional[str] = None
     status: Optional[str] = "open"
-    closing_date: Optional[datetime] = None
+    closing_date: Optional[ISTDateTime] = None
     social_media_links: Optional[str] = None
     created_by: Optional[int] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    created_at: Optional[ISTDateTime] = None
+    updated_at: Optional[ISTDateTime] = None
     posted_on_linkedin: bool = False
     posted_on_naukri: bool = False
     posted_on_indeed: bool = False
@@ -338,8 +340,8 @@ class CandidateOutNoInterview(BaseModel):
     source: Optional[str] = None
     resume_url: Optional[str] = None
     status: str
-    applied_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    applied_at: Optional[ISTDateTime] = None
+    updated_at: Optional[ISTDateTime] = None
     vacancy_title: Optional[str] = None
     vacancy_department: Optional[str] = None
 
@@ -348,7 +350,7 @@ class CandidateOutNoInterview(BaseModel):
 
 class CandidateOut(CandidateOutNoInterview):
     """Extended candidate response that includes interview_date when needed (e.g., shortlist APIs)."""
-    interview_date: Optional[datetime] = None  # Denormalized: next upcoming interview date from interviews table
+    interview_date: Optional[ISTDateTime] = None  # Denormalized: next upcoming interview date from interviews table
 
 class CandidateShortlist(BaseModel):
     interview_date: datetime = Field(..., description="Scheduled interview date and time in IST (Asia/Kolkata, UTC+05:30). Accepts timezone-aware (converted to IST) or naive datetime (assumed IST)")
@@ -462,6 +464,20 @@ class CandidateStatusUpdate(BaseModel):
             )
         return self
 
+
+class HiringNotificationOut(BaseModel):
+    notification_id: int
+    user_id: int
+    vacancy_id: Optional[int] = None
+    candidate_id: Optional[int] = None
+    notification_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: ISTDateTime
+
+    model_config = {"from_attributes": True}
+
 # Social Media Posting Schema
 class SocialMediaPost(BaseModel):
     platforms: List[Literal['linkedin', 'naukri', 'indeed', 'other']] = Field(..., min_length=1, description="Platforms to post on")
@@ -493,4 +509,18 @@ class SocialMediaPost(BaseModel):
                 )
 
         return self
+
+
+class HiringNotificationOut(BaseModel):
+    notification_id: int
+    user_id: int
+    vacancy_id: Optional[int] = None
+    candidate_id: Optional[int] = None
+    notification_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: ISTDateTime
+
+    model_config = {"from_attributes": True}
 

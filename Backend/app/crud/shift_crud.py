@@ -6,6 +6,7 @@ from app.db.models.shift import Shift, ShiftAssignment, ShiftNotification
 from app.db.models.user import User
 from app.db.models.leave import Leave
 from app.enums import RoleEnum
+from app.utils.timezone import now_ist
 
 
 def get_shifts_by_departments(db: Session, departments: Optional[List[str]] = None) -> List[Shift]:
@@ -30,6 +31,7 @@ from app.db.models.shift import Shift, ShiftAssignment, ShiftNotification
 from app.db.models.user import User
 from app.db.models.leave import Leave
 from app.enums import RoleEnum
+from app.utils.timezone import now_ist
 from app.utils.department_utils import department_tokens_lower, department_token_regex_pattern
 
 
@@ -223,7 +225,7 @@ def assign_shift(
         existing.assigned_by = assigned_by
         existing.notes = notes
         existing.is_reassigned = True
-        existing.updated_at = datetime.now()
+        existing.updated_at = now_ist()
         db.commit()
         db.refresh(existing)
         return existing
@@ -451,7 +453,7 @@ def update_shift_assignment(
     if notes is not None:
         assignment.notes = notes
     
-    assignment.updated_at = datetime.now()
+    assignment.updated_at = now_ist()
     db.commit()
     db.refresh(assignment)
     return assignment

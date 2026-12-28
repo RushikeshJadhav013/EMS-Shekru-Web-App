@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from typing import List, Optional
 from enum import Enum
 from app.db.database import get_db
+from app.utils.timezone import today_ist, to_ist_iso
 from app.crud.shift_crud import (
     create_shift,
     get_shift,
@@ -294,7 +295,7 @@ def get_my_shift_notifications(
                 created_at_str = None
                 if notification.created_at:
                     if hasattr(notification.created_at, 'isoformat'):
-                        created_at_str = notification.created_at.isoformat()
+                        created_at_str = to_ist_iso(notification.created_at)
                     else:
                         created_at_str = str(notification.created_at)
                 
@@ -686,13 +687,13 @@ def get_my_shift_schedule(
 ):
     """Get current user's shift schedule"""
     if not start_date:
-        start_date = date.today()
+        start_date = today_ist()
     if not end_date:
         end_date = start_date + timedelta(days=30)
     
     assignments = get_user_shift_assignments(db, current_user.user_id, start_date, end_date)
     
-    today = date.today()
+    today = today_ist()
     upcoming = [a for a in assignments if a.assignment_date >= today]
     past = [a for a in assignments if a.assignment_date < today]
     

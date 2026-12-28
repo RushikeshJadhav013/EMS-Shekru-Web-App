@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Optional, List, Literal
 
 from pydantic import BaseModel, Field, constr
+from app.utils.timezone import ISTDateTime
 
 
 class InterviewFeedbackBase(BaseModel):
@@ -40,8 +41,8 @@ class InterviewFeedbackOut(InterviewFeedbackBase):
     panel_member_id: int
     panel_member_name: Optional[str] = None
     panel_member_role: Optional[str] = None
-    created_at: datetime
-    updated_at: Optional[datetime] = None
+    created_at: ISTDateTime
+    updated_at: Optional[ISTDateTime] = None
 
     model_config = {"from_attributes": True}
 

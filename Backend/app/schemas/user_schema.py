@@ -3,6 +3,7 @@ from typing import Optional, Literal, List
 from datetime import datetime
 import re
 from app.enums import RoleEnum, GenderEnum
+from app.utils.timezone import ISTDateTime
 
 
 EMPLOYMENT_DATE_ORDER_MESSAGE = "Resignation date cannot be before joining date"
@@ -124,8 +125,8 @@ class UserBase(BaseModel):
             raise ValueError(f'Invalid gender value: {v}. Must be one of: male, female, other')
         return v
     
-    resignation_date: Optional[datetime] = Field(None, description="Resignation date if applicable")
-    joining_date: Optional[datetime] = Field(None, description="Date of joining (IST)")
+    resignation_date: Optional[ISTDateTime] = Field(None, description="Resignation date if applicable")
+    joining_date: Optional[ISTDateTime] = Field(None, description="Date of joining (IST)")
     pan_card: Optional[constr(min_length=10, max_length=10, strip_whitespace=True)] = Field(None, description="PAN card number (10 characters)")
     aadhar_card: Optional[constr(min_length=14, max_length=14, strip_whitespace=True)] = Field(None, description="Aadhar card number (format: 1234-5678-9012)")
     shift_type: Optional[Literal['general', 'morning', 'afternoon', 'day', 'night', 'rotational', 'rotating']] = Field(None, description="Shift type")
@@ -321,7 +322,7 @@ class UserOut(UserBase):
     employee_id: str
     is_active: bool
     profile_photo: Optional[str] = None
-    created_at: datetime
+    created_at: ISTDateTime
     company_id: Optional[int] = None
     branch_id: Optional[int] = None
 

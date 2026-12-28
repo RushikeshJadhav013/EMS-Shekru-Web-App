@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional
 from datetime import datetime
+from app.utils.timezone import ISTDateTime
 
 class LeaveAllocationConfigBase(BaseModel):
     total_annual_leave: int = Field(..., ge=1, le=365, description="Total annual leave days (1-365). Note: In calculations, annual leave bucket = sick + casual")
@@ -44,8 +45,8 @@ class LeaveAllocationConfigOut(LeaveAllocationConfigBase):
     id: int
     company_id: int = Field(..., gt=0, description="Company this configuration belongs to")
     is_active: bool
-    created_at: datetime
-    updated_at: Optional[datetime] = None
+    created_at: ISTDateTime
+    updated_at: Optional[ISTDateTime] = None
     updated_by: Optional[int] = None
 
     model_config = {"from_attributes": True}

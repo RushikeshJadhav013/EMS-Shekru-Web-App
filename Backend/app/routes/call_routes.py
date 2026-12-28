@@ -19,7 +19,7 @@ from app.core.config import settings
 from app.enums import RoleEnum
 from app.utils.employee_status import is_ex_employee
 from app.utils.tenant_scope import user_in_tenant_scope_clauses
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, to_ist_iso
 from app.realtime.socketio_app import emit_call_event, emit_incoming_call
 from app.services.call_reliability import (
     enqueue_room_cleanup,
@@ -553,6 +553,7 @@ async def _mark_call_missed_after_timeout(
                 {
                     "call_id": call_id,
                     "status": "missed",
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -568,6 +569,7 @@ async def _mark_call_missed_after_timeout(
                     "call_id": call_id,
                     "missed_user_ids": missed_user_ids,
                     "status": final_status or "active",
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -581,6 +583,7 @@ async def _mark_call_missed_after_timeout(
                 {
                     "call_id": call_id,
                     "status": final_status,
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -1071,6 +1074,7 @@ async def start_call(
                     "call_type": payload.call_type,
                     "room_name": room_name,
                     "status": "ringing",
+                    "timestamp": to_ist_iso(now_ist()),
                 },
             )
 
@@ -1090,6 +1094,7 @@ async def start_call(
         room_name=room_name,
         livekit_url=settings.LIVEKIT_URL,
         token=token,
+        connected_at=call.started_at,
     )
 
 
@@ -1148,6 +1153,8 @@ async def accept_call(
             "call_id": call.call_id,
             "accepted_by": current_user.user_id,
             "status": "accepted",
+            "connected_at": to_ist_iso(call.started_at),
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1226,6 +1233,7 @@ async def reject_call(
             "call_id": call_id,
             "rejected_by": current_user.user_id,
             "status": call_status,
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1240,6 +1248,7 @@ async def reject_call(
             {
                 "call_id": call_id,
                 "status": "rejected",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -1304,18 +1313,30 @@ async def join_call(
         current_user,
     )
 
+    updated_call = False
+    if not is_initiator and call.started_at is None:
+        call.started_at = now_ist()
+        if call.status == "ringing":
+            call.status = "active"
+        updated_call = True
+
     if participant.status in ("left", "missed"):
         participant.status = (
             "invited" if is_initiator else "accepted"
         )
         participant.left_at = None
+        updated_call = True
+
+    if updated_call:
         db.commit()
+        db.refresh(call)
 
     return CallTokenResponse(
         call_id=call.call_id,
         room_name=call.room_name,
         livekit_url=settings.LIVEKIT_URL,
         token=token,
+        connected_at=call.started_at,
     )
 
 
@@ -1436,6 +1457,7 @@ async def leave_call(
             "call_id": call_id,
             "left_by": current_user.user_id,
             "status": "left",
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1447,6 +1469,7 @@ async def leave_call(
                 "call_id": call_id,
                 "ended_by": current_user.user_id,
                 "status": "ended",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -1527,6 +1550,7 @@ async def end_call(
             "call_id": call_id,
             "ended_by": current_user.user_id,
             "status": "ended",
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1606,6 +1630,7 @@ async def mark_missed_call(
             "call_id": call_id,
             "missed_by": current_user.user_id,
             "status": call_status,
+            "timestamp": to_ist_iso(now_ist()),
         },
     )
 
@@ -1620,6 +1645,7 @@ async def mark_missed_call(
             {
                 "call_id": call_id,
                 "status": "missed",
+                "timestamp": to_ist_iso(now_ist()),
             },
         )
 
@@ -1679,8 +1705,9 @@ def get_call_history(
             "call_status": call.status,
             "participant_status": participant.status,
             "room_name": call.room_name,
-            "started_at": call.started_at,
-            "ended_at": call.ended_at,
+            "started_at": to_ist_iso(call.started_at),
+            "connected_at": to_ist_iso(call.started_at),
+            "ended_at": to_ist_iso(call.ended_at),
             "duration_seconds": (
                 max(
                     0,
@@ -1693,7 +1720,7 @@ def get_call_history(
                 if call.started_at and call.ended_at
                 else None
             ),
-            "created_at": call.created_at,
+            "created_at": to_ist_iso(call.created_at),
         }
         for call, participant in records
     ]

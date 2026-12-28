@@ -14,14 +14,17 @@ from app.schemas.hiring_schema import (
     SocialMediaPost,
     CandidateShortlist,
     CandidateStatusUpdate,
+    HiringNotificationOut,
 )
 from app.db.database import get_db
 from app.dependencies import get_current_user, get_tenant_scope, require_roles
 from app.enums import RoleEnum
 from app.db.models.hiring import Vacancy, Candidate
 from app.db.models.interview import Interview
+from app.db.models.notification import HiringNotification
 from app.db.models.user import User
 from app.schemas.interview_schema import InterviewCreate
+from app.utils.timezone import now_ist, now_ist_aware
 from datetime import datetime, timedelta
 import json
 import os
@@ -115,6 +118,22 @@ def create_vacancy(
     db.add(db_vacancy)
     db.commit()
     db.refresh(db_vacancy)
+
+    try:
+        db.add(
+            HiringNotification(
+                user_id=current_user.user_id,
+                vacancy_id=db_vacancy.vacancy_id,
+                notification_type="vacancy_created",
+                title="New Vacancy Created",
+                message=f"Vacancy '{db_vacancy.title}' was created.",
+                is_read=False,
+                created_at=now_ist(),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     
     # Get candidates count
     candidates_count = db.query(func.count(Candidate.candidate_id)).filter(
@@ -202,7 +221,7 @@ def update_vacancy(
     for field, value in update_data.items():
         setattr(vacancy, field, value)
     
-    vacancy.updated_at = datetime.now()
+    vacancy.updated_at = now_ist_aware()
     db.commit()
     db.refresh(vacancy)
     
@@ -267,7 +286,7 @@ def post_to_social_media(
         existing_links.update(post_data.links)
         vacancy.social_media_links = json.dumps(existing_links)
     
-    vacancy.updated_at = datetime.now()
+    vacancy.updated_at = now_ist_aware()
     db.commit()
     db.refresh(vacancy)
     
@@ -614,7 +633,7 @@ def update_candidate_resume(
         buffer.write(content)
 
     candidate.resume_url = f"/{file_path}"
-    candidate.updated_at = datetime.now()
+    candidate.updated_at = now_ist_aware()
 
     db.commit()
     db.refresh(candidate)
@@ -840,9 +859,26 @@ def update_candidate_status(
     # Update status
     candidate.status = new_status
     
-    candidate.updated_at = datetime.now()
+    candidate.updated_at = now_ist_aware()
     db.commit()
     db.refresh(candidate)
+
+    try:
+        db.add(
+            HiringNotification(
+                user_id=current_user.user_id,
+                vacancy_id=candidate.vacancy_id,
+                candidate_id=candidate.candidate_id,
+                notification_type="candidate_status_updated",
+                title="Candidate Status Updated",
+                message=f"Candidate '{candidate.name}' status updated to '{new_status}'.",
+                is_read=False,
+                created_at=now_ist(),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     
     result = CandidateOutNoInterview.model_validate(candidate)
     if vacancy:
@@ -962,7 +998,7 @@ def update_candidate(
 
         setattr(candidate, field, value)
 
-    candidate.updated_at = datetime.now()
+    candidate.updated_at = now_ist_aware()
     db.commit()
     db.refresh(candidate)
     
@@ -990,4 +1026,46 @@ def delete_candidate(
     db.delete(candidate)
     db.commit()
     return None
+
+
+@router.get("/notifications", response_model=List[HiringNotificationOut])
+def get_hiring_notifications(
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Get hiring notifications for the current Admin/HR user."""
+    return (
+        db.query(HiringNotification)
+        .filter(HiringNotification.user_id == current_user.user_id)
+        .order_by(HiringNotification.created_at.desc())
+        .all()
+    )
+
+
+@router.put("/notifications/{notification_id}/read", response_model=HiringNotificationOut)
+def mark_hiring_notification_read(
+    notification_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Mark a hiring notification as read."""
+    notification = (
+        db.query(HiringNotification)
+        .filter(
+            HiringNotification.notification_id == notification_id,
+            HiringNotification.user_id == current_user.user_id,
+        )
+        .first()
+    )
+    if not notification:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Hiring notification not found",
+        )
+    notification.is_read = True
+    db.commit()
+    db.refresh(notification)
+    return notification
 

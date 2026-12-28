@@ -14,7 +14,7 @@ from app.db.models.call_reliability import (
     CallCleanupJob,
 )
 from app.core.config import settings
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, to_ist_iso
 from app.realtime.socketio_app import emit_call_event
 from app.routes.call_routes import cancel_ringing_timeout
 
@@ -367,6 +367,8 @@ async def receive_livekit_webhook(request: Request):
                                 "call_id": call_id,
                                 "joined_by": user_id,
                                 "status": "joined",
+                                "connected_at": to_ist_iso(call.started_at),
+                                "timestamp": to_ist_iso(current_time),
                                 "source": "livekit_webhook",
                             },
                         )
@@ -406,6 +408,7 @@ async def receive_livekit_webhook(request: Request):
                                 "call_id": call_id,
                                 "left_by": user_id,
                                 "status": "left",
+                                "timestamp": to_ist_iso(current_time),
                                 "source": "livekit_webhook",
                             },
                         )
@@ -458,6 +461,7 @@ async def receive_livekit_webhook(request: Request):
                                 {
                                     "call_id": call_id,
                                     "status": final_status,
+                                    "timestamp": to_ist_iso(current_time),
                                     "source": "livekit_webhook",
                                 },
                             )
@@ -500,6 +504,7 @@ async def receive_livekit_webhook(request: Request):
                                 "call_id": call_id,
                                 "missed_user_id": user_id,
                                 "status": "missed",
+                                "timestamp": to_ist_iso(current_time),
                                 "source": "livekit_webhook",
                             },
                         )
@@ -527,6 +532,7 @@ async def receive_livekit_webhook(request: Request):
                                 {
                                     "call_id": call_id,
                                     "status": "missed",
+                                    "timestamp": to_ist_iso(current_time),
                                     "source": "livekit_webhook",
                                 },
                             )
@@ -575,6 +581,7 @@ async def receive_livekit_webhook(request: Request):
                         {
                             "call_id": call_id,
                             "status": call.status,
+                            "timestamp": to_ist_iso(current_time),
                             "source": "livekit_webhook",
                         },
                     )

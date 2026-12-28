@@ -12,6 +12,7 @@ from pydantic import (
 )
 
 from app.enums import ExpenseCategoryEnum
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class ExpenseBase(BaseModel):
@@ -60,7 +61,7 @@ class ExpenseBase(BaseModel):
     @field_validator("expense_date")
     @classmethod
     def validate_expense_date(cls, value: datetime) -> datetime:
-        if value.date() > date.today():
+        if value.date() > today_ist():
             raise ValueError("Only past and today's dates are accepted.")
 
         return value
@@ -140,7 +141,7 @@ class ExpenseUpdate(BaseModel):
     @field_validator("expense_date")
     @classmethod
     def validate_expense_date(cls, value: datetime | None) -> datetime | None:
-        if value is not None and value.date() > date.today():
+        if value is not None and value.date() > today_ist():
             raise ValueError("Only past and today's dates are accepted.")
 
         return value
@@ -165,7 +166,7 @@ class ExpenseOut(BaseModel):
 
     category: ExpenseCategoryEnum
     sub_category: str
-    expense_date: datetime
+    expense_date: ISTDateTime
     amount: Decimal
 
     description: str | None = None
@@ -183,7 +184,7 @@ class ExpenseOut(BaseModel):
     status: str
     approved_amount: Decimal | None = None
     approved_by: int | None = None
-    approved_at: datetime | None = None
+    approved_at: ISTDateTime | None = None
     rejection_reason: str | None = None
 
     payment_mode: str | None = None
@@ -191,10 +192,10 @@ class ExpenseOut(BaseModel):
     transaction_reference: str | None = None
     payment_status: str
     paid_by: int | None = None
-    closed_at: datetime | None = None
+    closed_at: ISTDateTime | None = None
 
-    created_at: datetime
-    updated_at: datetime
+    created_at: ISTDateTime
+    updated_at: ISTDateTime
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -206,6 +207,6 @@ class ExpenseNotificationOut(BaseModel):
     title: str
     message: str
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     model_config = ConfigDict(from_attributes=True)

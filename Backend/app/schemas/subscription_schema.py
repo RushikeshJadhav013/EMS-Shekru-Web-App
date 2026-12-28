@@ -2,6 +2,7 @@ from pydantic import BaseModel, validator
 from typing import Optional
 from datetime import datetime
 from decimal import Decimal
+from app.utils.timezone import ISTDateTime
 
 
 class SubscriptionPlanBase(BaseModel):
@@ -64,8 +65,8 @@ class SubscriptionPlanUpdate(BaseModel):
 class SubscriptionPlanOut(SubscriptionPlanBase):
     plan_id: int
     is_active: bool
-    created_on: datetime
-    updated_on: Optional[datetime] = None
+    created_on: ISTDateTime
+    updated_on: Optional[ISTDateTime] = None
     created_by: Optional[int] = None
     updated_by: Optional[int] = None
     
@@ -94,10 +95,10 @@ class AdminSubscriptionOut(BaseModel):
     admin_id: int
     plan_id: int
     is_active: bool
-    start_date: datetime
-    end_date: Optional[datetime] = None
-    created_on: datetime
-    updated_on: Optional[datetime] = None
+    start_date: ISTDateTime
+    end_date: Optional[ISTDateTime] = None
+    created_on: ISTDateTime
+    updated_on: Optional[ISTDateTime] = None
     plan: Optional[SubscriptionPlanOut] = None
     
     model_config = {"from_attributes": True}
@@ -127,10 +128,10 @@ class CompanySubscriptionOut(BaseModel):
     company_id: int
     plan_id: int
     is_active: bool
-    start_date: datetime
-    end_date: Optional[datetime] = None
-    created_on: datetime
-    updated_on: Optional[datetime] = None
+    start_date: ISTDateTime
+    end_date: Optional[ISTDateTime] = None
+    created_on: ISTDateTime
+    updated_on: Optional[ISTDateTime] = None
     created_by: Optional[int] = None
     updated_by: Optional[int] = None
     plan: Optional[SubscriptionPlanOut] = None
@@ -157,10 +158,10 @@ class BranchSubscriptionOut(BaseModel):
     branch_id: int
     plan_id: int
     is_active: bool
-    start_date: datetime
-    end_date: Optional[datetime] = None
-    created_on: datetime
-    updated_on: Optional[datetime] = None
+    start_date: ISTDateTime
+    end_date: Optional[ISTDateTime] = None
+    created_on: ISTDateTime
+    updated_on: Optional[ISTDateTime] = None
     created_by: Optional[int] = None
     updated_by: Optional[int] = None
     plan: Optional[SubscriptionPlanOut] = None
