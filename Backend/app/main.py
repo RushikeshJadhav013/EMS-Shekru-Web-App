@@ -228,7 +228,9 @@ try:
 
         for table_name, col_name, col_ddl in (
             ("calls", "presenter_user_id", "ALTER TABLE calls ADD COLUMN presenter_user_id INT NULL"),
+            ("calls", "screen_share_generation", "ALTER TABLE calls ADD COLUMN screen_share_generation INT NOT NULL DEFAULT 0"),
             ("call_participants", "deleted_at", "ALTER TABLE call_participants ADD COLUMN deleted_at DATETIME NULL"),
+            ("call_participants", "intentional_leave", "ALTER TABLE call_participants ADD COLUMN intentional_leave TINYINT(1) NOT NULL DEFAULT 0"),
         ):
             col_result = conn.execute(
                 text(

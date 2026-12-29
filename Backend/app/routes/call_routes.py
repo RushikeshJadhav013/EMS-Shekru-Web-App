@@ -6,8 +6,8 @@ import logging
 from datetime import timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
-from sqlalchemy import or_
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from livekit import api
 
@@ -17,6 +17,8 @@ from app.db.models.user import User
 from app.db.models.chat import ChatSession, ChatMember
 from app.db.models.call import Call, CallParticipant
 from app.schemas.call_schema import (
+    ActiveCallInfoOut,
+    ActiveCallResponse,
     CallHistoryDeleteRequest,
     CallStartRequest,
     CallTokenResponse,
@@ -771,11 +773,13 @@ async def _cleanup_stale_active_calls():
             ]
 
             for item in participants:
-                if item.status == "joined":
+                if item.status in ("joined", "accepted") or (
+                    call.started_at is not None and item.user_id == call.initiated_by
+                ):
                     item.status = "left"
                     item.left_at = current_time
 
-                elif item.status in ("invited", "accepted"):
+                elif item.status == "invited":
                     item.status = "missed"
                     item.left_at = current_time
 
@@ -1404,23 +1408,25 @@ async def join_call(
         current_user,
     )
 
-    updated_call = False
+    current_time = now_ist()
     if not is_initiator and call.started_at is None:
-        call.started_at = now_ist()
+        call.started_at = current_time
         if call.status == "ringing":
             call.status = "active"
-        updated_call = True
 
-    if participant.status in ("left", "missed"):
-        participant.status = (
-            "invited" if is_initiator else "accepted"
-        )
-        participant.left_at = None
-        updated_call = True
+    if participant.status != "joined":
+        participant.status = "joined"
+    if participant.joined_at is None:
+        participant.joined_at = current_time
+    participant.left_at = None
+    participant.intentional_leave = False
 
-    if updated_call:
-        db.commit()
-        db.refresh(call)
+    has_other_invited = _has_pending_invited_invitees(db, call)
+    db.commit()
+    db.refresh(call)
+
+    if not is_initiator and not has_other_invited:
+        cancel_ringing_timeout(call.call_id)
 
     return CallTokenResponse(
         call_id=call.call_id,
@@ -1473,8 +1479,10 @@ async def leave_call(
 
     participant.status = "left"
     participant.left_at = current_time
+    participant.intentional_leave = True
 
     presenter_cleared = False
+    cleared_lock_generation = int(getattr(call, "screen_share_generation", 0) or 0)
     if call.presenter_user_id is not None and int(call.presenter_user_id) == int(current_user.user_id):
         call.presenter_user_id = None
         presenter_cleared = True
@@ -1525,7 +1533,12 @@ async def leave_call(
         )
 
         for item in pending:
-            item.status = "missed"
+            if item.status == "accepted" or (
+                call.started_at is not None and item.user_id == call.initiated_by
+            ):
+                item.status = "left"
+            else:
+                item.status = "missed"
             item.left_at = current_time
 
     participant_ids = _get_call_participant_ids(
@@ -1545,6 +1558,7 @@ async def leave_call(
             {
                 "call_id": call_id,
                 "presenter_user_id": None,
+                "lock_generation": cleared_lock_generation,
                 "stopped_by": current_user.user_id,
                 "timestamp": to_ist_iso(current_time),
             },
@@ -1645,11 +1659,13 @@ async def end_call(
     ]
 
     for item in participants:
-        if item.status == "joined":
+        if item.status in ("joined", "accepted") or (
+            call.started_at is not None and item.user_id == call.initiated_by
+        ):
             item.status = "left"
             item.left_at = current_time
 
-        elif item.status in ("invited", "accepted"):
+        elif item.status == "invited":
             item.status = "missed"
             item.left_at = current_time
 
@@ -1797,31 +1813,50 @@ async def start_screen_share(
     if participant.status not in allowed_statuses:
         raise HTTPException(status_code=403, detail="Join or accept the call before sharing your screen")
 
-    # Atomic conditional update so simultaneous start requests serialize cleanly at the DB row level.
+    # Atomic lock acquisition from presenter_user_id IS NULL so concurrent requests serialize cleanly.
     updated_rows = (
         db.query(Call)
         .filter(
             Call.call_id == call_id,
             Call.status.in_(ACTIVE_CALL_STATUSES),
-            or_(
-                Call.presenter_user_id.is_(None),
-                Call.presenter_user_id == int(current_user.user_id),
-            ),
+            Call.presenter_user_id.is_(None),
         )
         .update(
-            {"presenter_user_id": int(current_user.user_id)},
+            {
+                "presenter_user_id": int(current_user.user_id),
+                "screen_share_generation": func.coalesce(Call.screen_share_generation, 0) + 1,
+            },
             synchronize_session=False,
         )
     )
     if updated_rows == 0:
+        db.expire_all()
+        fresh_call = db.query(Call).filter(Call.call_id == call_id).first()
+        if (
+            fresh_call
+            and fresh_call.status in ACTIVE_CALL_STATUSES
+            and fresh_call.presenter_user_id is not None
+            and int(fresh_call.presenter_user_id) == int(current_user.user_id)
+        ):
+            current_gen = int(getattr(fresh_call, "screen_share_generation", 0) or 0)
+            return ScreenShareResponse(
+                call_id=call_id,
+                presenter_user_id=current_user.user_id,
+                lock_generation=current_gen,
+                is_sharing=True,
+                message="Screen sharing already active",
+            )
         db.rollback()
         raise HTTPException(
             status_code=409,
             detail="Another participant is already sharing their screen",
         )
 
-    participant_ids = _get_call_participant_ids(db, call_id)
     db.commit()
+    db.expire_all()
+    fresh_call = db.query(Call).filter(Call.call_id == call_id).first()
+    lock_gen = int(getattr(fresh_call, "screen_share_generation", 0) or 0) if fresh_call else 1
+    participant_ids = _get_call_participant_ids(db, call_id)
 
     await _notify_all_participants(
         participant_ids,
@@ -1830,6 +1865,7 @@ async def start_screen_share(
             "call_id": call_id,
             "presenter_user_id": current_user.user_id,
             "presenter_name": current_user.name,
+            "lock_generation": lock_gen,
             "timestamp": to_ist_iso(now_ist()),
         },
     )
@@ -1837,6 +1873,7 @@ async def start_screen_share(
     return ScreenShareResponse(
         call_id=call_id,
         presenter_user_id=current_user.user_id,
+        lock_generation=lock_gen,
         is_sharing=True,
         message="Screen sharing started",
     )
@@ -1845,15 +1882,28 @@ async def start_screen_share(
 @router.post("/{call_id}/screen-share/stop", response_model=ScreenShareResponse)
 async def stop_screen_share(
     call_id: int,
+    lock_generation: Optional[int] = Query(None, ge=0, description="Optional screen-share generation to guard against stale stop events"),
     current_user: User = Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
     db: Session = Depends(get_db),
 ):
     call, _ = _get_call_for_user(db, call_id, current_user, scope)
+    current_gen = int(getattr(call, "screen_share_generation", 0) or 0)
+
+    if lock_generation is not None and current_gen != lock_generation:
+        return ScreenShareResponse(
+            call_id=call_id,
+            presenter_user_id=call.presenter_user_id,
+            lock_generation=current_gen,
+            is_sharing=call.presenter_user_id is not None,
+            message="Stale screen share stop ignored",
+        )
+
     if call.presenter_user_id is None:
         return ScreenShareResponse(
             call_id=call_id,
             presenter_user_id=None,
+            lock_generation=current_gen,
             is_sharing=False,
             message="No active screen share",
         )
@@ -1877,6 +1927,7 @@ async def stop_screen_share(
         {
             "call_id": call_id,
             "presenter_user_id": None,
+            "lock_generation": current_gen,
             "stopped_by": current_user.user_id,
             "timestamp": to_ist_iso(now_ist()),
         },
@@ -1885,8 +1936,79 @@ async def stop_screen_share(
     return ScreenShareResponse(
         call_id=call_id,
         presenter_user_id=None,
+        lock_generation=current_gen,
         is_sharing=False,
         message="Screen sharing stopped",
+    )
+
+
+# ============================================================
+# ACTIVE CALL RECOVERY
+# ============================================================
+
+@router.get("/active", response_model=ActiveCallResponse)
+def get_active_call_for_recovery(
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Return the authenticated user's latest active/ringing call eligibility for browser refresh recovery."""
+    if not current_user.is_active or is_ex_employee(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Your account cannot access active calls",
+        )
+
+    query = (
+        db.query(Call, CallParticipant)
+        .join(CallParticipant, CallParticipant.call_id == Call.call_id)
+        .filter(
+            CallParticipant.user_id == current_user.user_id,
+            CallParticipant.deleted_at.is_(None),
+            CallParticipant.status != "rejected",
+            Call.company_id == scope.get("company_id"),
+            Call.status.in_(ACTIVE_CALL_STATUSES),
+        )
+    )
+    if scope.get("branch_id") is not None:
+        query = query.filter(
+            or_(
+                Call.branch_id == scope.get("branch_id"),
+                Call.branch_id.is_(None),
+            )
+        )
+
+    row = query.order_by(Call.created_at.desc()).first()
+    if not row:
+        return ActiveCallResponse(has_active_call=False, call=None)
+
+    call, participant = row
+    initiator = db.query(User).filter(User.user_id == call.initiated_by).first()
+    chat = db.query(ChatSession).filter(ChatSession.chat_id == call.chat_id).first()
+    is_initiator = int(call.initiated_by) == int(current_user.user_id)
+    can_rejoin = is_initiator or participant.status in ("accepted", "joined", "left", "missed")
+
+    return ActiveCallResponse(
+        has_active_call=True,
+        call=ActiveCallInfoOut(
+            call_id=call.call_id,
+            chat_id=call.chat_id,
+            chat_type=chat.chat_type if chat else None,
+            group_name=chat.name if (chat and chat.chat_type == "group") else None,
+            call_type=call.call_type,
+            call_status=call.status,
+            room_name=call.room_name,
+            initiated_by=call.initiated_by,
+            initiator_name=initiator.name if initiator else str(call.initiated_by),
+            participant_status=participant.status,
+            can_rejoin=can_rejoin,
+            is_intentional_leave=bool(getattr(participant, "intentional_leave", False)),
+            presenter_user_id=call.presenter_user_id,
+            lock_generation=int(getattr(call, "screen_share_generation", 0) or 0),
+            started_at=call.started_at,
+            connected_at=call.started_at,
+            created_at=call.created_at,
+        ),
     )
 
 

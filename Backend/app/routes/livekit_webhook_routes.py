@@ -406,6 +406,7 @@ async def receive_livekit_webhook(request: Request):
                                 {
                                     "call_id": call_id,
                                     "presenter_user_id": None,
+                                    "lock_generation": int(getattr(call, "screen_share_generation", 0) or 0),
                                     "stopped_by": user_id,
                                     "timestamp": to_ist_iso(current_time),
                                     "source": "livekit_webhook",
@@ -580,11 +581,13 @@ async def receive_livekit_webhook(request: Request):
                 ]
 
                 for participant in participants:
-                    if participant.status == "joined":
+                    if participant.status in ("joined", "accepted") or (
+                        call.started_at is not None and participant.user_id == call.initiated_by
+                    ):
                         participant.status = "left"
                         participant.left_at = current_time
 
-                    elif participant.status in ("invited", "accepted"):
+                    elif participant.status == "invited":
                         participant.status = "missed"
                         participant.left_at = current_time
 

@@ -1,5 +1,6 @@
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Integer,
     String,
@@ -50,6 +51,7 @@ class Call(Base):
     room_name = Column(String(255), nullable=False, unique=True)
     status = Column(String(20), nullable=False, default="ringing")
     presenter_user_id = Column(Integer, nullable=True)
+    screen_share_generation = Column(Integer, nullable=False, default=0)
 
     started_at = Column(DateTime, nullable=True)
     ended_at = Column(DateTime, nullable=True)
@@ -77,6 +79,7 @@ class CallParticipant(Base):
     status = Column(String(20), nullable=False, default="invited")
     joined_at = Column(DateTime, nullable=True)
     left_at = Column(DateTime, nullable=True)
+    intentional_leave = Column(Boolean, nullable=False, default=False)
     deleted_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
