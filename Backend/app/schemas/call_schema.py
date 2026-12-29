@@ -58,5 +58,31 @@ class CallHistoryDeleteRequest(BaseModel):
 class ScreenShareResponse(BaseModel):
     call_id: int
     presenter_user_id: Optional[int] = None
+    lock_generation: int = 0
     is_sharing: bool
     message: str
+
+
+class ActiveCallInfoOut(BaseModel):
+    call_id: int
+    chat_id: str
+    chat_type: Optional[str] = None
+    group_name: Optional[str] = None
+    call_type: str
+    call_status: str
+    room_name: str
+    initiated_by: int
+    initiator_name: Optional[str] = None
+    participant_status: str
+    can_rejoin: bool
+    is_intentional_leave: bool
+    presenter_user_id: Optional[int] = None
+    lock_generation: int = 0
+    started_at: Optional[ISTDateTime] = None
+    connected_at: Optional[ISTDateTime] = None
+    created_at: ISTDateTime
+
+
+class ActiveCallResponse(BaseModel):
+    has_active_call: bool
+    call: Optional[ActiveCallInfoOut] = None
