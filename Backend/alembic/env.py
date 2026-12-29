@@ -43,6 +43,8 @@ from app.db.models.call_reliability import (
     LiveKitWebhookEvent,
     CallCleanupJob,
 )
+from app.db.models.employee_email_history import EmployeeEmailHistory
+
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config

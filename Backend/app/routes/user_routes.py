@@ -1,4 +1,6 @@
 from app.services.email_service import send_employee_email
+from uuid import uuid4
+from app.db.models.employee_email_history import EmployeeEmailHistory
 from app.db.models.project import Project
 from app.db.models.project_member import ProjectMember
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
@@ -295,7 +297,9 @@ def get_email_recipients(
         description="Optional project ID to filter active project members",
     ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
     scope: dict = Depends(get_tenant_scope),
 ):
     employees = _get_email_eligible_recipients(
@@ -323,6 +327,7 @@ def get_email_recipients(
     }
 
 
+
 @router.post("/send-email", summary="Send email to selected employees")
 def send_email_to_employees(
     payload: EmployeeEmailRequest,
@@ -331,10 +336,11 @@ def send_email_to_employees(
         description="Optional project ID to restrict recipients"
     ),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
     scope: dict = Depends(get_tenant_scope),
 ):
-    # Get recipients allowed for the logged-in Admin/HR
     eligible_employees = _get_email_eligible_recipients(
         db=db,
         current_user=current_user,
@@ -349,7 +355,6 @@ def send_email_to_employees(
 
     requested_ids = payload.recipient_ids
 
-    # Validate all recipient IDs before sending any email
     invalid_ids = [
         user_id for user_id in requested_ids
         if user_id not in eligible_by_id
@@ -364,31 +369,97 @@ def send_email_to_employees(
             },
         )
 
+    batch_id = str(uuid4())
     sent_ids = []
     failed_ids = []
 
-    # Send a separate email to each recipient
-    for user_id in requested_ids:
-        employee = eligible_by_id[user_id]
+    try:
+        for user_id in requested_ids:
+            employee = eligible_by_id[user_id]
 
-        success = send_employee_email(
-            email=employee.email,
-            subject=payload.subject,
-            message=payload.message,
+            success = send_employee_email(
+                email=employee.email,
+                subject=payload.subject,
+                message=payload.message,
+            )
+
+            email_status = "SENT" if success else "FAILED"
+
+            db.add(
+                EmployeeEmailHistory(
+                    company_id=scope["company_id"],
+                    sender_id=current_user.user_id,
+                    recipient_id=employee.user_id,
+                    recipient_email=employee.email,
+                    subject=payload.subject,
+                    message=payload.message,
+                    status=email_status,
+                    batch_id=batch_id,
+                )
+            )
+
+            if success:
+                sent_ids.append(user_id)
+            else:
+                failed_ids.append(user_id)
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Email history could not be saved",
         )
-
-        if success:
-            sent_ids.append(user_id)
-        else:
-            failed_ids.append(user_id)
 
     return {
         "message": "Email sending process completed",
+        "batch_id": batch_id,
         "total_recipients": len(requested_ids),
         "sent_count": len(sent_ids),
         "failed_count": len(failed_ids),
         "sent_recipient_ids": sent_ids,
         "failed_recipient_ids": failed_ids,
+    }
+
+
+@router.get("/email/history", summary="Admin/HR Email History")
+def get_employee_email_history(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
+    scope: dict = Depends(get_tenant_scope),
+):
+    history = (
+        db.query(EmployeeEmailHistory)
+        .filter(
+            EmployeeEmailHistory.sender_id == current_user.user_id,
+            EmployeeEmailHistory.company_id == scope["company_id"],
+        )
+        .order_by(
+            EmployeeEmailHistory.sent_at.desc(),
+            EmployeeEmailHistory.id.desc(),
+        )
+        .all()
+    )
+
+    return {
+        "total": len(history),
+        "history": [
+            {
+                "id": item.id,
+                "batch_id": item.batch_id,
+                "sender_id": item.sender_id,
+                "recipient_id": item.recipient_id,
+                "recipient_email": item.recipient_email,
+                "subject": item.subject,
+                "message": item.message,
+                "status": item.status,
+                "sent_at": item.sent_at,
+            }
+            for item in history
+        ],
     }
 
 
