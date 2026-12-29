@@ -558,6 +558,30 @@ def generate_salary_slip_pdf(
     return buffer
 
 
+def _build_ctc_summary_rows(
+    ctc_annual: float,
+    monthly_ctc: float,
+    total_deductions_annual: float,
+    monthly_deductions: float,
+    net_take_home_annual: float,
+    monthly_take_home: float,
+) -> list:
+    """Build CTC summary rows with wrapped Paragraph labels so long titles stay inside borders."""
+    label_style = ParagraphStyle(
+        "CTCSummaryLabel",
+        fontName="Helvetica-Bold",
+        fontSize=11,
+        leading=13,
+        textColor=BLACK,
+    )
+    return [
+        ["", "Per Annum", "Per Month"],
+        [Paragraph("A) Total Cost To Company (CTC / Gross):", label_style), format_currency_int(ctc_annual), format_currency(monthly_ctc)],
+        [Paragraph("B) Total Deductions (PF + PT):", label_style), format_currency_int(total_deductions_annual), format_currency(monthly_deductions)],
+        [Paragraph("Net In-Hand Salary (A - B):", label_style), format_currency_int(net_take_home_annual), format_currency(monthly_take_home)],
+    ]
+
+
 def _build_salary_annexure_elements(
     employee_name: str,
     designation: str,
@@ -644,8 +668,8 @@ def _build_salary_annexure_elements(
     elements.append(Spacer(1, 15))
     
     # Reuse consistent widths across all tables in this section
-    col_widths = [2.8*inch, 1.5*inch, 1.5*inch]
-    table_total_width = sum(col_widths)  # Total width: 5.8*inch
+    col_widths = [3.2*inch, 1.5*inch, 1.5*inch]
+    table_total_width = sum(col_widths)  # Total width: 6.2*inch
     
     # ===== EMPLOYEE INFO TABLE =====
     info_data = [
@@ -731,12 +755,14 @@ def _build_salary_annexure_elements(
     monthly_deductions = round(total_deductions_annual / 12, 2)
     net_take_home_annual = max(0.0, total_gross_annual - total_deductions_annual)
     monthly_take_home = round(net_take_home_annual / 12, 2)
-    ctc_data = [
-        ["", "Per Annum", "Per Month"],
-        ["A) Total Cost To Company (CTC / Gross):", format_currency_int(ctc_annual), format_currency(monthly_ctc)],
-        ["B) Total Deductions (PF + PT):", format_currency_int(total_deductions_annual), format_currency(monthly_deductions)],
-        ["Net In-Hand Salary (A - B):", format_currency_int(net_take_home_annual), format_currency(monthly_take_home)],
-    ]
+    ctc_data = _build_ctc_summary_rows(
+        ctc_annual,
+        monthly_ctc,
+        total_deductions_annual,
+        monthly_deductions,
+        net_take_home_annual,
+        monthly_take_home,
+    )
     
     ctc_table = Table(ctc_data, colWidths=col_widths)
     ctc_table.setStyle(TableStyle([
@@ -748,6 +774,7 @@ def _build_salary_annexure_elements(
         ('FONTNAME', (0, 1), (0, -1), 'Helvetica-Bold'),
         ('FONTSIZE', (0, 0), (-1, -1), 11),
         ('ALIGN', (1, 1), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('TOPPADDING', (0, 0), (-1, -1), 6),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
         ('BOX', (0, 0), (-1, -1), 1, BLACK),
@@ -1719,8 +1746,8 @@ def generate_offer_letter_pdf(
     monthly_in_hand = round((total_gross_annual - total_deductions_annual) / 12, 2)
     
     # Salary Components table
-    col_widths = [2.8*inch, 1.5*inch, 1.5*inch]
-    table_total_width = sum(col_widths)  # Total width: 5.8*inch
+    col_widths = [3.2*inch, 1.5*inch, 1.5*inch]
+    table_total_width = sum(col_widths)  # Total width: 6.2*inch
     
     # Employee info table - use same width as components table
     info_data = [
@@ -1812,12 +1839,14 @@ def generate_offer_letter_pdf(
     monthly_deductions = round(total_deductions_annual / 12, 2)
     net_take_home_annual = max(0.0, total_gross_annual - total_deductions_annual)
     monthly_take_home = round(net_take_home_annual / 12, 2)
-    ctc_data = [
-        ["", "Per Annum", "Per Month"],
-        ["A) Total Cost To Company (CTC / Gross):", format_currency_int(ctc_annual), format_currency(monthly_ctc)],
-        ["B) Total Deductions (PF + PT):", format_currency_int(total_deductions_annual), format_currency(monthly_deductions)],
-        ["Net In-Hand Salary (A - B):", format_currency_int(net_take_home_annual), format_currency(monthly_take_home)],
-    ]
+    ctc_data = _build_ctc_summary_rows(
+        ctc_annual,
+        monthly_ctc,
+        total_deductions_annual,
+        monthly_deductions,
+        net_take_home_annual,
+        monthly_take_home,
+    )
     
     ctc_table = Table(ctc_data, colWidths=col_widths)
     ctc_table.setStyle(TableStyle([
@@ -1830,6 +1859,7 @@ def generate_offer_letter_pdf(
         # Data rows 11pt
         ('FONTSIZE', (0, 1), (-1, -1), 11),
         ('ALIGN', (1, 1), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('TOPPADDING', (0, 0), (-1, -1), 6),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
         ('BOX', (0, 0), (-1, -1), 0.5, BLACK),

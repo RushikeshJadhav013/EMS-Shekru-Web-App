@@ -18,7 +18,6 @@ from app.schemas.user_schema import (
     EmployeeEmailRequest,
     validate_address_text,
     validate_employment_dates,
-    validate_resignation_date_bounds,
     EMPLOYMENT_DATE_ORDER_MESSAGE,
     user_validation_error_message,
 )
@@ -751,13 +750,16 @@ def get_all_employees_public(
             detail="Employees cannot access the employee directory"
         )
 
-    # Apply search filter
+    # Apply search filter across name, email, department, employee_id, and designation
     if search:
+        search_lower = search.strip().lower()
         employees = [
             emp for emp in employees
-            if search.lower() in emp.name.lower()
-            or search.lower() in emp.email.lower()
-            or (emp.department and search.lower() in emp.department.lower())
+            if (emp.name and search_lower in emp.name.lower())
+            or (emp.email and search_lower in emp.email.lower())
+            or (emp.department and search_lower in emp.department.lower())
+            or (emp.employee_id and search_lower in emp.employee_id.lower())
+            or (emp.designation and search_lower in emp.designation.lower())
         ]
 
     # Apply department filter
@@ -1051,7 +1053,6 @@ def update_employee(
     if joining_date is not None:
         employee.joining_date = _parse_optional_form_datetime(joining_date)
     try:
-        validate_resignation_date_bounds(employee.resignation_date)
         validate_employment_dates(employee.joining_date, employee.resignation_date)
     except ValueError as exc:
         raise HTTPException(

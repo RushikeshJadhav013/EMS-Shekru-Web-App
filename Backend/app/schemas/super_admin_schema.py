@@ -2,6 +2,7 @@ from datetime import datetime
 import re
 from pydantic import BaseModel, EmailStr, validator
 from app.enums import GenderEnum
+from app.utils.timezone import ISTDateTime
 
 class SuperAdminBase(BaseModel):
     name: str
@@ -44,8 +45,8 @@ class SuperAdminUpdate(SuperAdminBase):
 class SuperAdminOut(SuperAdminBase):
     super_admin_id: int
     is_active: bool
-    created_on: datetime | None = None
-    updated_on: datetime | None = None
+    created_on: ISTDateTime | None = None
+    updated_on: ISTDateTime | None = None
     created_by: int | None = None
     updated_by: int | None = None
 

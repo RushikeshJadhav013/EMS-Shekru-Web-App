@@ -90,8 +90,9 @@ class Settings(BaseSettings):
         extra = "ignore"  # Ignore extra fields in env files for backward compatibility
  
 def get_ist_now() -> datetime:
-    """Get current datetime in IST (server is set to IST)."""
-    return datetime.now()
+    """Get current datetime in IST (naive)."""
+    from app.utils.timezone import now_ist
+    return now_ist()
 
 def utc_to_ist(utc_dt: datetime) -> datetime:
     """Deprecated: project is IST-only. Returns input unchanged."""

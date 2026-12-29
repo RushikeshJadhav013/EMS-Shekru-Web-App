@@ -6,6 +6,7 @@ JWT in handshake auth matches REST: Authorization: Bearer <token> semantics.
 Uses AsyncServer with async_mode='asgi'.
 """
 
+import asyncio
 import socketio
 from jose import jwt, JWTError
 from sqlalchemy import func
@@ -15,6 +16,7 @@ from app.db.database import SessionLocal
 from app.db.models.user import User
 from app.db.models.chat import ChatSession, ChatMember
 from app.utils.employee_status import is_ex_employee
+from app.utils.timezone import now_ist, to_ist_iso
 
 
 def _chat_room(chat_type: str, chat_id: str) -> str:
@@ -23,6 +25,14 @@ def _chat_room(chat_type: str, chat_id: str) -> str:
 
 def _user_room(user_id: int) -> str:
     return f"user:{user_id}"
+
+
+def _company_room(company_id: int) -> str:
+    return f"company:{int(company_id)}"
+
+
+_user_sids: dict[int, set[str]] = {}
+_company_online_users: dict[int, set[int]] = {}
 
 
 # FastAPI's CORSMiddleware in app/main.py already sets CORS headers for /socket.io.
@@ -63,6 +73,7 @@ def _parse_socket_token(token: str):
         user_data = {
             "user_id": user.user_id,
             "email": user.email,
+            "company_id": user.company_id,
         }
 
     return user_data
@@ -146,17 +157,75 @@ async def connect(sid, environ, auth):
     await sio.save_session(sid, user_data)
 
     # Personal room for call notifications
-    await sio.enter_room(
-        sid,
-        _user_room(user_data["user_id"]),
-    )
+    user_id = int(user_data["user_id"])
+    company_id = user_data.get("company_id")
+    await sio.enter_room(sid, _user_room(user_id))
+
+    sids = _user_sids.setdefault(user_id, set())
+    was_offline = len(sids) == 0
+    sids.add(sid)
+
+    if company_id is not None:
+        cid = int(company_id)
+        await sio.enter_room(sid, _company_room(cid))
+        _company_online_users.setdefault(cid, set()).add(user_id)
+        if was_offline:
+            await sio.emit(
+                "user:online",
+                {
+                    "user_id": user_id,
+                    "is_online": True,
+                    "timestamp": to_ist_iso(now_ist()),
+                },
+                room=_company_room(cid),
+                skip_sid=sid,
+            )
 
     return True
 
 
 @sio.event
 async def disconnect(sid):
+    session = await sio.get_session(sid)
+    if not session:
+        return
+
+    user_id = int(session["user_id"])
+    company_id = session.get("company_id")
+    sids = _user_sids.get(user_id)
+    if sids is not None:
+        sids.discard(sid)
+        if not sids:
+            _user_sids.pop(user_id, None)
+            if company_id is not None:
+                cid = int(company_id)
+                online_set = _company_online_users.get(cid)
+                if online_set is not None:
+                    online_set.discard(user_id)
+                await sio.emit(
+                    "user:offline",
+                    {
+                        "user_id": user_id,
+                        "is_online": False,
+                        "timestamp": to_ist_iso(now_ist()),
+                    },
+                    room=_company_room(cid),
+                )
     return
+
+
+@sio.on("presence:list")
+async def get_online_presence(sid, data=None):
+    session = await sio.get_session(sid)
+    if not session:
+        return {"ok": False, "error": "Not authenticated"}
+    company_id = session.get("company_id")
+    if company_id is None:
+        return {"ok": True, "online_user_ids": []}
+    return {
+        "ok": True,
+        "online_user_ids": sorted(_company_online_users.get(int(company_id), set())),
+    }
 
 
 # ---------------- CHAT EVENTS ----------------
@@ -238,6 +307,27 @@ async def emit_chat_new_message(
 ) -> None:
     room = _chat_room(chat_type, chat_id)
     await sio.emit("chat:new_message", msg, room=room)
+
+
+async def emit_chat_user_notification(
+    recipient_ids: list[int],
+    notification_payload: dict,
+) -> None:
+    """Deliver background incoming message notifications directly to each recipient's personal user room."""
+    unique_ids = sorted({int(uid) for uid in recipient_ids if uid is not None})
+    if not unique_ids:
+        return
+    await asyncio.gather(
+        *(
+            sio.emit(
+                "chat:notification",
+                notification_payload,
+                room=_user_room(uid),
+            )
+            for uid in unique_ids
+        ),
+        return_exceptions=True,
+    )
 
 
 async def emit_chat_typing(

@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional, List
 import io
 import csv
@@ -422,7 +422,7 @@ def export_leave_pdf(
 
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 from app.utils.timezone import now_ist
 from app.db.models.leave import Leave
@@ -550,7 +550,15 @@ def delete_leave(db: Session, leave_id: int, user_id: int, company_id: int | Non
     return True
 
 
-def get_leave_balance(db: Session, user_id: int, company_id: int | None = None):
+def get_leave_balance(
+    db: Session,
+    user_id: int,
+    company_id: int | None = None,
+    year: Optional[int] = None,
+):
+    target_year = year or now_ist().date().year
+    year_start = date(target_year, 1, 1)
+    year_end = date(target_year, 12, 31)
     if company_id is None:
         try:
             company_id = get_user_company_id(db, user_id)
@@ -614,10 +622,14 @@ def get_leave_balance(db: Session, user_id: int, company_id: int | None = None):
             leave_type = raw_type
         start_date = leave.start_date.date() if isinstance(leave.start_date, datetime) else leave.start_date
         end_date = leave.end_date.date() if isinstance(leave.end_date, datetime) else leave.end_date
+        if end_date < year_start or start_date > year_end:
+            continue
+        effective_start = max(start_date, year_start)
+        effective_end = min(end_date, year_end)
         days = int(
             compute_chargeable_days(
-                start_date,
-                end_date,
+                effective_start,
+                effective_end,
                 duration_days=_duration_days_value(leave),
             )
         )

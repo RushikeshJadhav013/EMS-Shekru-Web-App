@@ -5,6 +5,7 @@ Pydantic models for request validation and response serialization.
 from pydantic import BaseModel, Field, field_validator, model_validator, constr, computed_field
 from datetime import date, datetime, timedelta
 from typing import Optional, Literal
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class WFHRequestCreate(BaseModel):
@@ -23,7 +24,7 @@ class WFHRequestCreate(BaseModel):
         if v < date(2000, 1, 1):
             raise ValueError('Start date cannot be before year 2000')
         # Disallow any past dates; must be today or future at schema level
-        if v < date.today():
+        if v < today_ist():
             raise ValueError('Start date cannot be in the past')
         return v
 
@@ -65,10 +66,10 @@ class WFHRequestOut(BaseModel):
     reason: str = Field(..., description="Reason for WFH request")
     status: str = Field(default="Pending", description="Request status")
     approved_by: Optional[int] = Field(None, description="Approver user ID")
-    approved_at: Optional[datetime] = Field(None, description="Approval timestamp")
+    approved_at: Optional[ISTDateTime] = Field(None, description="Approval timestamp")
     rejection_reason: Optional[str] = Field(None, description="Rejection reason")
-    created_at: datetime = Field(..., description="Request submission timestamp")
-    updated_at: Optional[datetime] = Field(None, description="Last update timestamp")
+    created_at: ISTDateTime = Field(..., description="Request submission timestamp")
+    updated_at: Optional[ISTDateTime] = Field(None, description="Last update timestamp")
 
     model_config = {"from_attributes": True}
 
@@ -151,7 +152,7 @@ class WFHNotificationOut(BaseModel):
     title: str = Field(..., min_length=1, max_length=255, description="Notification title")
     message: str = Field(..., min_length=1, max_length=1000, description="Notification message")
     is_read: bool = Field(..., description="Read status")
-    created_at: datetime = Field(..., description="Creation timestamp")
+    created_at: ISTDateTime = Field(..., description="Creation timestamp")
 
     model_config = {"from_attributes": True}
 

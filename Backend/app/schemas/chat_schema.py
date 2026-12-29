@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field, constr, field_validator
 from typing import List, Optional
 from datetime import datetime
+from app.utils.timezone import ISTDateTime
 
 class ChatUserSchema(BaseModel):
     user_id: int
@@ -15,7 +16,7 @@ class GroupChatMemberOut(BaseModel):
     name: str
     role: str
     group_role: str
-    joined_at: Optional[datetime] = None
+    joined_at: Optional[ISTDateTime] = None
     profile_photo: Optional[str] = None
 
     @field_validator("role", "group_role", mode="before")
@@ -31,6 +32,7 @@ class MessageSchema(BaseModel):
     sender_id: int
     content: str
     timestamp: float
+    timestamp_ist: Optional[str] = None
     read_by: Optional[List[int]] = []
     # Display-only: message time in IST (HH:MM:SS)
     time_ist: Optional[str] = None
@@ -63,7 +65,7 @@ class TypingStatusPayload(BaseModel):
 class ChatMemberSchema(BaseModel):
     user_id: int
     role: str
-    joined_at: Optional[datetime] = None
+    joined_at: Optional[ISTDateTime] = None
     display_name: Optional[str] = None
     profile_photo: Optional[str] = None
 
@@ -82,9 +84,9 @@ class ChatSessionSchema(BaseModel):
     chat_type: str
     name: Optional[str] = None
     created_by_id: Optional[int] = None
-    created_at: Optional[datetime] = None
+    created_at: Optional[ISTDateTime] = None
     member_count: Optional[int] = None
-    last_message_at: Optional[datetime] = None
+    last_message_at: Optional[ISTDateTime] = None
     members: List[ChatMemberSchema] = Field(default_factory=list)
 
     class Config:
@@ -104,7 +106,7 @@ class ChatNotificationOut(BaseModel):
     title: str
     message: str
     is_read: bool
-    created_at: datetime
+    created_at: ISTDateTime
 
     class Config:
         from_attributes = True

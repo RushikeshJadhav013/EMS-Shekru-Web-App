@@ -3,8 +3,9 @@ Minimal IST-only time helpers.
 All timestamps are naive datetimes representing IST (Asia/Kolkata).
 """
 from datetime import datetime, date, time
-from typing import Optional
+from typing import Annotated, Optional
 from zoneinfo import ZoneInfo
+from pydantic import PlainSerializer
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -12,6 +13,32 @@ IST = ZoneInfo("Asia/Kolkata")
 def now_ist() -> datetime:
     """Current wall-clock time in Asia/Kolkata as a naive datetime."""
     return datetime.now(IST).replace(tzinfo=None)
+
+
+def now_ist_aware() -> datetime:
+    """Current wall-clock time in Asia/Kolkata with explicit +05:30 offset."""
+    return datetime.now(IST)
+
+
+def ensure_ist_aware(dt: Optional[datetime]) -> Optional[datetime]:
+    """Attach +05:30 to naive datetimes (assumed IST) or convert aware datetimes to IST without double-shifting."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=IST)
+    return dt.astimezone(IST)
+
+
+def to_ist_iso(value: Optional[datetime | date]) -> Optional[str]:
+    """Serialize datetime to ISO-8601 +05:30 string; keep date-only values as YYYY-MM-DD."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return ensure_ist_aware(value).isoformat()
+    return value.isoformat()
+
+
+ISTDateTime = Annotated[datetime, PlainSerializer(to_ist_iso, when_used="json")]
 
 
 def today_ist() -> date:

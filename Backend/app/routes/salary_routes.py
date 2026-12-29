@@ -2176,10 +2176,13 @@ def get_my_salary_notifications(
 ):
     """
     Get all salary notifications for the current user.
-    Employees and HR can view their own notifications.
+    Employees and HR can view their own notifications; Admins receive an empty list
+    instead of 403 when polling the global notification bell.
     """
-    _enforce_admin_block_by_user_id(db, current_user, current_user.user_id, "view salary notifications")
     _assert_current_in_scope(db, current_user, scope)
+    if current_user.role == RoleEnum.ADMIN:
+        return []
+    _enforce_admin_block_by_user_id(db, current_user, current_user.user_id, "view salary notifications")
     notifications = list_salary_notifications(
         db,
         current_user.user_id,
@@ -2264,6 +2267,8 @@ def get_unread_notifications_count(
     Get count of unread salary notifications for the current user.
     """
     _assert_current_in_scope(db, current_user, scope)
+    if current_user.role == RoleEnum.ADMIN:
+        return {"unread_count": 0}
     _enforce_admin_block_by_user_id(
         db, current_user, current_user.user_id, "view salary notification count"
     )

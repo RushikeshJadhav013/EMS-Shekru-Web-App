@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_
 from typing import List, Optional
 from datetime import datetime, date
+from app.utils.timezone import now_ist_aware
 from app.schemas.interview_schema import (
     InterviewCreate,
     InterviewUpdate,
@@ -320,7 +321,7 @@ def update_interview(
     for field, value in update_data.items():
         setattr(interview, field, value)
     
-    interview.updated_at = datetime.now()
+    interview.updated_at = now_ist_aware()
     db.commit()
     db.refresh(interview)
     
@@ -355,7 +356,7 @@ def update_interview_status(
     # Update status only
     interview.status = status_update.status
     
-    interview.updated_at = datetime.now()
+    interview.updated_at = now_ist_aware()
     db.commit()
     db.refresh(interview)
     

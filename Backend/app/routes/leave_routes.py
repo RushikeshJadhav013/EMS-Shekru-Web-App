@@ -151,7 +151,12 @@ def _enforce_leave_business_rules(
         )
 
     if not is_unpaid_leave(leave_type):
-        balances = get_leave_balance(db, user.user_id, company_id=company_id)
+        balances = get_leave_balance(
+            db,
+            user.user_id,
+            company_id=company_id,
+            year=start_dt.year,
+        )
         eligible_types = {b["leave_type"] for b in balances}
         if leave_type in eligible_types:
             balance_entry = next(
@@ -443,11 +448,17 @@ def view_my_leave(
 
 @router.get("/balance", response_model=LeaveBalanceResponse)
 def leave_balance(
+    year: Optional[int] = Query(None, ge=2000, le=2100, description="Calendar year (default: current IST year)"),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
 ):
-    balances = get_leave_balance(db, user.user_id, company_id=int(scope["company_id"]))
+    balances = get_leave_balance(
+        db,
+        user.user_id,
+        company_id=int(scope["company_id"]),
+        year=year,
+    )
     return {"balances": balances}
 
 

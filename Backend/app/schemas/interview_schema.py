@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field, field_validator, constr
 from typing import Optional, List, Literal, Union
 from datetime import datetime, date, timedelta
 import json
+from app.utils.timezone import ISTDateTime
 
 
 class InterviewBase(BaseModel):
@@ -12,8 +13,8 @@ class InterviewBase(BaseModel):
 
     candidate_id: int = Field(..., gt=0, description="Candidate ID")
     vacancy_id: int = Field(..., gt=0, description="Vacancy ID")
-    start_time: datetime = Field(..., description="Interview start time in IST (Asia/Kolkata, UTC+05:30)")
-    end_time: Optional[datetime] = Field(None, description="Interview end time in IST (optional)")
+    start_time: ISTDateTime = Field(..., description="Interview start time in IST (Asia/Kolkata, UTC+05:30)")
+    end_time: Optional[ISTDateTime] = Field(None, description="Interview end time in IST (optional)")
     mode: Optional[Literal['onsite', 'remote', 'phone']] = Field(None, description="Interview mode")
     location: Optional[constr(max_length=255, strip_whitespace=True)] = Field(None, description="Interview location (room/address/call link)")
     round_type: Optional[constr(max_length=100, strip_whitespace=True)] = Field(None, description="Interview round type (e.g., HR, Technical, Managerial)")
@@ -119,8 +120,8 @@ class InterviewBaseOut(BaseModel):
 
     candidate_id: int = Field(..., gt=0, description="Candidate ID")
     vacancy_id: int = Field(..., gt=0, description="Vacancy ID")
-    start_time: datetime = Field(..., description="Interview start time in IST (Asia/Kolkata, UTC+05:30)")
-    end_time: Optional[datetime] = Field(None, description="Interview end time in IST (optional)")
+    start_time: ISTDateTime = Field(..., description="Interview start time in IST (Asia/Kolkata, UTC+05:30)")
+    end_time: Optional[ISTDateTime] = Field(None, description="Interview end time in IST (optional)")
     mode: Optional[Literal['onsite', 'remote', 'phone']] = Field(None, description="Interview mode")
     location: Optional[constr(max_length=255, strip_whitespace=True)] = Field(None, description="Interview location (room/address/call link)")
     round_type: Optional[constr(max_length=100, strip_whitespace=True)] = Field(None, description="Interview round type (e.g., HR, Technical, Managerial)")
@@ -235,8 +236,8 @@ class InterviewOutBasic(InterviewBaseOut):
     interview_id: int = Field(..., gt=0)
     status: Literal['scheduled', 'completed', 'cancelled', 'no_show', 'rescheduled']
     scheduled_by: Optional[int] = Field(None, gt=0)
-    scheduled_at: datetime
-    updated_at: Optional[datetime] = None
+    scheduled_at: ISTDateTime
+    updated_at: Optional[ISTDateTime] = None
 
     # Denormalized fields for convenience
     candidate_name: Optional[str] = None
@@ -250,8 +251,8 @@ class InterviewOut(InterviewBaseOut):
     interview_id: int = Field(..., gt=0)
     status: Literal['scheduled', 'completed', 'cancelled', 'no_show', 'rescheduled']
     scheduled_by: Optional[int] = Field(None, gt=0)
-    scheduled_at: datetime
-    updated_at: Optional[datetime] = None
+    scheduled_at: ISTDateTime
+    updated_at: Optional[ISTDateTime] = None
     
     # Denormalized fields for convenience
     candidate_name: Optional[str] = None

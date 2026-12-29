@@ -13,7 +13,7 @@ from app.services.office_timing_service import build_office_timings_map
 from app.db.models.department import Department
 from app.enums import RoleEnum, TaskStatus
 from app.dependencies import get_current_user, require_roles, get_tenant_scope
-from app.utils.timezone import now_ist, get_today_bounds_ist
+from app.utils.timezone import now_ist, today_ist, ist_start_of_day, to_ist_iso, get_today_bounds_ist
 from app.utils.department_utils import department_tokens_lower, department_token_regex_pattern
 from app.utils.team_lead_scope import get_team_lead_project_peer_employee_ids
 
@@ -264,7 +264,7 @@ def admin_dashboard(
             "id": att.attendance_id,
             "type": "check-in",
             "user": usr.name,
-            "time": ist_check_in.isoformat(),
+            "time": to_ist_iso(ist_check_in),
             "status": status,
         })
 
@@ -431,13 +431,11 @@ def hr_dashboard(
     for leave, usr in recent_leave_requests:
         # Convert leave start_date to IST for frontend display
         leave_time = leave.start_date or now_ist()
-        if leave_time.tzinfo is None:
-            leave_time = leave_time
         recent_activities.append({
             "id": f"leave-{leave.leave_id}",
             "type": "leave",
             "user": usr.name,
-            "time": leave_time.isoformat(),
+            "time": to_ist_iso(leave_time),
             "status": (leave.status or "pending").lower(),
             "description": leave.reason or f"{leave.leave_type or 'Leave'} request",
         })
@@ -482,12 +480,11 @@ def hr_dashboard(
         
         # Convert UTC check_in time to IST for frontend display
         check_in_time = att.check_in if att.check_in else now_ist()
-        ist_check_in = check_in_time
         recent_activities.append({
             "id": f"attendance-{att.attendance_id}",
             "type": "attendance",
             "user": usr.name,
-            "time": ist_check_in.isoformat(),
+            "time": to_ist_iso(check_in_time),
             "status": status,
             "description": "Checked in",
         })
@@ -495,13 +492,11 @@ def hr_dashboard(
     for joiner in recent_joiners_records:
         # Convert joining date to IST for frontend display
         join_time = joiner.joining_date or joiner.created_at or now_ist()
-        if join_time.tzinfo is None:
-            join_time = join_time
         recent_activities.append({
             "id": f"join-{joiner.user_id}",
             "type": "join",
             "user": joiner.name,
-            "time": join_time.isoformat(),
+            "time": to_ist_iso(join_time),
             "status": "new-joiner",
             "description": f"Joined {joiner.department or 'company'}",
         })
@@ -622,10 +617,9 @@ def manager_dashboard(
         .filter(
             dept_match,
             role_filter,
-            Task.status != TaskStatus.COMPLETED.value,
+            Task.status.notin_([TaskStatus.COMPLETED.value, TaskStatus.CANCELLED.value]),
             Task.due_date.isnot(None),
-            Task.due_date < now_ist()
-            ,
+            Task.due_date < ist_start_of_day(today_ist()),
             *_user_scope_filters(scope),
         )
         .scalar() or 0
@@ -695,7 +689,7 @@ def manager_dashboard(
             "id": f"attendance-{att.attendance_id}",
             "type": "attendance",
             "user": usr.name,
-            "time": ist_check_in.isoformat(),
+            "time": to_ist_iso(ist_check_in),
             "description": "Checked in",
             "status": status,
         })
@@ -722,7 +716,7 @@ def manager_dashboard(
             "id": f"leave-{leave.leave_id}",
             "type": "leave",
             "user": usr.name,
-            "time": ist_start_date.isoformat(),
+            "time": to_ist_iso(ist_start_date),
             "description": "Leave request pending approval",
             "status": leave.status.lower(),
         })
@@ -738,13 +732,11 @@ def manager_dashboard(
     for task, usr in recent_tasks:
         # Convert task due_date to IST for frontend display
         task_time = task.due_date or now_ist()
-        if task_time.tzinfo is None:
-            task_time = task_time
         activities.append({
             "id": f"task-{task.task_id}",
             "type": "task",
             "user": usr.name,
-            "time": task_time.isoformat(),
+            "time": to_ist_iso(task_time),
             "description": task.title,
             "status": task.status.lower(),
         })
@@ -955,7 +947,7 @@ def team_lead_dashboard(
             "id": att.attendance_id,
             "type": "check-in",
             "user": usr.name,
-            "time": ist_check_in.isoformat(),
+            "time": to_ist_iso(ist_check_in),
             "status": status,
         })
 

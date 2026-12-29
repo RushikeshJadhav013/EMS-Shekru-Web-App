@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import os
 import re
@@ -33,6 +33,7 @@ from app.schemas.chat_schema import (
 from app.services.chat_service import conversation_id
 from app.realtime.socketio_app import (
     emit_chat_new_message,
+    emit_chat_user_notification,
     emit_chat_typing,
     emit_chat_read_receipt,
     emit_chat_message_edited,
@@ -46,7 +47,7 @@ from app.utils.team_lead_scope import (
     get_team_lead_managed_employee_ids,
     team_lead_can_chat_with_user,
 )
-from app.utils.timezone import now_ist
+from app.utils.timezone import now_ist, to_ist_iso
 from app.utils.tenant_scope import user_in_tenant_scope_clauses
 from zoneinfo import ZoneInfo
 
@@ -185,6 +186,7 @@ def _message_to_dict(m: ChatMessage) -> dict:
     # in `timestamp` for backwards compatibility.
     time_ist = ""
     timestamp_epoch = 0.0
+    timestamp_ist_iso = ""
     try:
         if isinstance(m.timestamp, (int, float)):
             # Backward compatibility if any old rows still have float timestamps
@@ -199,16 +201,19 @@ def _message_to_dict(m: ChatMessage) -> dict:
 
         ts_ist = ts_utc.astimezone(ZoneInfo("Asia/Kolkata"))
         time_ist = ts_ist.strftime("%H:%M:%S")
+        timestamp_ist_iso = ts_ist.isoformat()
         timestamp_epoch = ts_utc.timestamp()
     except Exception:
         time_ist = ""
         timestamp_epoch = 0.0
+        timestamp_ist_iso = ""
 
     d = {
         "id": m.msg_id,
         "sender_id": m.sender_id,
         "content": m.content or "",
         "timestamp": timestamp_epoch,
+        "timestamp_ist": timestamp_ist_iso or None,
         "read_by": list(m.read_by) if m.read_by is not None else [],
         "time_ist": time_ist,
     }
@@ -228,8 +233,9 @@ def _create_chat_notifications(
     msg_id: str,
     content: str,
     has_attachment: bool = False,
+    chat_type: str = "private",
     scope: dict | None = None,
-) -> None:
+) -> tuple[list[int], dict]:
     if scope is not None:
         _assert_chat_in_scope(db, chat_id=chat_id, scope=scope)
     members = (
@@ -237,8 +243,9 @@ def _create_chat_notifications(
         .filter(ChatMember.chat_id == chat_id, ChatMember.user_id != sender_id)
         .all()
     )
-    if not members:
-        return
+    recipient_ids = [int(row[0]) for row in members if row and row[0] is not None]
+    if not recipient_ids:
+        return [], {}
 
     sender_q = db.query(User).filter(User.user_id == sender_id)
     if scope is not None:
@@ -257,10 +264,10 @@ def _create_chat_notifications(
     title = f"New message from {sender_name}"
     message = text_preview
 
-    for row in members:
+    for uid in recipient_ids:
         db.add(
             ChatNotification(
-                user_id=row[0],
+                user_id=uid,
                 chat_id=chat_id,
                 msg_id=msg_id,
                 sender_id=sender_id,
@@ -270,6 +277,18 @@ def _create_chat_notifications(
                 is_read=False,
             )
         )
+
+    return recipient_ids, {
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        "msg_id": msg_id,
+        "sender_id": int(sender_id),
+        "sender_name": sender_name,
+        "notification_type": notification_type,
+        "title": title,
+        "message": message,
+        "created_at": to_ist_iso(now_ist()),
+    }
 
 
 @router.get("/users", response_model=List[ChatUserSchema])
@@ -416,14 +435,36 @@ def create_or_get_private_conversation(
                 detail="A private chat with this id exists in a different company scope.",
             )
 
-        session_obj = (
-            db.query(ChatSession)
-            .filter(ChatSession.chat_id == conv_id)
-            .filter(*_chat_session_scope_filters(scope))
-            .first()
-        )
-        if not session_obj:
-            member_ids = {current.user_id, user_id}
+        member_ids = {int(current.user_id), int(user_id)}
+        if existing_any:
+            changed = False
+            if existing_any.is_deleted:
+                existing_any.is_deleted = False
+                changed = True
+            # If the same company's 1-on-1 session was originally bound to another branch,
+            # promote it to company-wide (branch_id=None) instead of failing with a duplicate PK.
+            if scope.get("branch_id") is not None and existing_any.branch_id not in (None, scope.get("branch_id")):
+                existing_any.branch_id = None
+                changed = True
+            existing_member_ids = {
+                int(uid)
+                for (uid,) in db.query(ChatMember.user_id)
+                .filter(ChatMember.chat_id == conv_id)
+                .all()
+            }
+            for uid in member_ids - existing_member_ids:
+                db.add(
+                    ChatMember(
+                        chat_id=conv_id,
+                        user_id=uid,
+                        role=ChatMemberRoleEnum.MEMBER,
+                    )
+                )
+                changed = True
+            if changed:
+                existing_any.member_count = len(member_ids | existing_member_ids)
+                db.commit()
+        else:
             session_obj = ChatSession(
                 chat_id=conv_id,
                 company_id=scope["company_id"],
@@ -668,7 +709,7 @@ async def send_message(
     with SessionLocal() as db:
         _assert_chat_member_in_scope(db, chat_id=chat_id, current=current, scope=scope)
         msg_id = str(uuid.uuid4())
-        ts = datetime.utcnow()  # UTC naive datetime
+        ts = datetime.now(timezone.utc).replace(tzinfo=None)  # UTC naive datetime
         row = ChatMessage(
             msg_id=msg_id,
             chat_id=chat_id,
@@ -680,13 +721,14 @@ async def send_message(
         db.add(row)
         # Ensure parent message row exists before child chat_notifications inserts.
         db.flush()
-        _create_chat_notifications(
+        recipient_ids, notif_payload = _create_chat_notifications(
             db,
             chat_id=chat_id,
             sender_id=current.user_id,
             msg_id=msg_id,
             content=validated_content,
             has_attachment=False,
+            chat_type=chat_type,
             scope=scope,
         )
         session_obj = db.query(ChatSession).filter(ChatSession.chat_id == chat_id).first()
@@ -696,6 +738,11 @@ async def send_message(
         msg = _message_to_dict(row)
 
     await emit_chat_new_message(chat_type, chat_id, msg)
+    if recipient_ids:
+        await emit_chat_user_notification(
+            recipient_ids,
+            {**notif_payload, "message_data": msg},
+        )
     return msg
 
 
@@ -725,7 +772,7 @@ async def send_message_with_file(
             document=file,
         )
         msg_id = str(uuid.uuid4())
-        ts = datetime.utcnow()  # UTC naive datetime
+        ts = datetime.now(timezone.utc).replace(tzinfo=None)  # UTC naive datetime
         row = ChatMessage(
             msg_id=msg_id,
             chat_id=chat_id,
@@ -741,13 +788,14 @@ async def send_message_with_file(
         db.add(row)
         # Ensure parent message row exists before child chat_notifications inserts.
         db.flush()
-        _create_chat_notifications(
+        recipient_ids, notif_payload = _create_chat_notifications(
             db,
             chat_id=chat_id,
             sender_id=current.user_id,
             msg_id=msg_id,
             content=validated_content,
             has_attachment=True,
+            chat_type=chat_type,
             scope=scope,
         )
         session_obj = db.query(ChatSession).filter(ChatSession.chat_id == chat_id).first()
@@ -757,6 +805,11 @@ async def send_message_with_file(
         msg = _message_to_dict(row)
 
     await emit_chat_new_message(chat_type, chat_id, msg)
+    if recipient_ids:
+        await emit_chat_user_notification(
+            recipient_ids,
+            {**notif_payload, "message_data": msg},
+        )
     return msg
 
 
@@ -1019,7 +1072,7 @@ async def edit_message(
         )
         if not msg:
             raise HTTPException(404, "Message not found")
-        now_ts = datetime.utcnow()
+        now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
         if msg.sender_id != current.user_id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only edit your own messages")
         if (now_ts - msg.timestamp).total_seconds() > 120:
@@ -1052,7 +1105,7 @@ async def delete_message(
         )
         if not msg:
             raise HTTPException(404, "Message not found")
-        now_ts = datetime.utcnow()
+        now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
         if msg.sender_id != current.user_id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only delete your own messages")
         if (now_ts - msg.timestamp).total_seconds() > 300:
@@ -1094,24 +1147,15 @@ def list_user_chat_sessions(
     response = []
 
     for session in sessions:
-        member_rows = (
-            db.query(ChatMember, User)
-            .outerjoin(User, User.user_id == ChatMember.user_id)
-            .filter(ChatMember.chat_id == session.chat_id)
-            .all()
-        )
-
         members = []
-
-        for member, user in member_rows:
+        for member in (session.members or []):
+            user = getattr(member, "user", None)
             members.append({
                 "user_id": member.user_id,
                 "role": member.role,
                 "joined_at": member.joined_at,
                 "display_name": user.name if user else None,
-                "profile_photo": (
-                    user.profile_photo if user else None
-                ),
+                "profile_photo": _normalize_profile_photo(user.profile_photo if user else None),
             })
 
         response.append({

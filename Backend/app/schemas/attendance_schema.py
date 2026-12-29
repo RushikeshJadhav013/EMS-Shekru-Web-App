@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field, field_validator, constr, computed_field
 from typing import Optional, Dict, Any, Union, Literal
 from datetime import datetime
 import json
+from app.utils.timezone import ISTDateTime, to_ist_iso
 
 class LocationData(BaseModel):
     latitude: float = Field(..., ge=-90, le=90, description="Latitude (-90 to 90)")
@@ -9,7 +10,7 @@ class LocationData(BaseModel):
     address: Optional[constr(max_length=500)] = Field(None, description="Human-readable address")
     place_name: Optional[constr(max_length=255)] = Field(None, description="Place name")
     accuracy: Optional[float] = Field(None, ge=0, le=10000, description="GPS accuracy in meters")
-    timestamp: Optional[datetime] = Field(None, description="Location timestamp")
+    timestamp: Optional[ISTDateTime] = Field(None, description="Location timestamp")
 
     @field_validator('latitude')
     @classmethod
@@ -44,7 +45,7 @@ class LocationData(BaseModel):
             'address': self.address,
             'place_name': self.place_name,
             'accuracy': self.accuracy,
-            'timestamp': self.timestamp.isoformat() if self.timestamp else None
+            'timestamp': to_ist_iso(self.timestamp)
         }
 
 class AttendanceBase(BaseModel):
@@ -57,8 +58,8 @@ class AttendanceOut(AttendanceBase):
     attendance_id: int = Field(..., gt=0, description="Unique attendance ID")
     company_id: int = Field(..., gt=0, description="Company this attendance belongs to")
     user_id: int = Field(..., gt=0, description="User ID")
-    check_in: datetime = Field(..., description="Check-in timestamp")
-    check_out: Optional[datetime] = Field(None, description="Check-out timestamp")
+    check_in: ISTDateTime = Field(..., description="Check-in timestamp")
+    check_out: Optional[ISTDateTime] = Field(None, description="Check-out timestamp")
     total_hours: float = Field(default=0.0, ge=0, le=24, description="Total work hours (0-24)")
     work_summary: Optional[str] = Field(None, description="Work summary")
     work_report: Optional[str] = Field(None, description="Work report file path or URL")
@@ -120,5 +121,18 @@ class AttendanceOut(AttendanceBase):
                 raise ValueError('Task deadline reason cannot exceed 500 characters')
             return v.strip()
         return None
+
+    model_config = {"from_attributes": True}
+
+
+class AttendanceNotificationOut(BaseModel):
+    notification_id: int
+    user_id: int
+    attendance_id: Optional[int] = None
+    notification_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: ISTDateTime
 
     model_config = {"from_attributes": True}

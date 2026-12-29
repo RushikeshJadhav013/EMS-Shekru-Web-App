@@ -13,6 +13,7 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
 from app.db.database import Base
+from app.utils.timezone import now_ist
 
 
 class Expense(Base):
@@ -90,16 +91,18 @@ class Expense(Base):
     )
     closed_at = Column(DateTime, nullable=True)
 
-    # Timestamps
+    # Timestamps (IST)
     created_at = Column(
         DateTime,
+        default=now_ist,
         server_default=func.now(),
         nullable=False,
     )
     updated_at = Column(
         DateTime,
+        default=now_ist,
+        onupdate=now_ist,
         server_default=func.now(),
-        onupdate=func.now(),
         nullable=False,
     )
 

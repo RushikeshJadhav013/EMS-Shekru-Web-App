@@ -265,7 +265,7 @@ def read_calendar(
         if start_date:
             start = datetime.strptime(start_date, "%Y-%m-%d").date()
         else:
-            start = datetime.utcnow().date()
+            start = today_ist()
         if end_date:
             end = datetime.strptime(end_date, "%Y-%m-%d").date()
         else:

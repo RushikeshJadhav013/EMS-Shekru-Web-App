@@ -49,6 +49,7 @@ class Call(Base):
     call_type = Column(String(10), nullable=False)  # audio / video
     room_name = Column(String(255), nullable=False, unique=True)
     status = Column(String(20), nullable=False, default="ringing")
+    presenter_user_id = Column(Integer, nullable=True)
 
     started_at = Column(DateTime, nullable=True)
     ended_at = Column(DateTime, nullable=True)
@@ -76,6 +77,7 @@ class CallParticipant(Base):
     status = Column(String(20), nullable=False, default="invited")
     joined_at = Column(DateTime, nullable=True)
     left_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("call_id", "user_id", name="uq_call_participant"),
