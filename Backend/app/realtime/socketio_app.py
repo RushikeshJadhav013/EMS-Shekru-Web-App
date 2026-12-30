@@ -306,7 +306,12 @@ async def emit_chat_new_message(
     msg: dict,
 ) -> None:
     room = _chat_room(chat_type, chat_id)
-    await sio.emit("chat:new_message", msg, room=room)
+    envelope = {
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        **msg,
+    }
+    await sio.emit("chat:new_message", envelope, room=room)
 
 
 async def emit_chat_user_notification(
