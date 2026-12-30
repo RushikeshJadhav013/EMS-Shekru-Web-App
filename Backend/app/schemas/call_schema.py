@@ -73,8 +73,10 @@ class ActiveCallInfoOut(BaseModel):
     room_name: str
     initiated_by: int
     initiator_name: Optional[str] = None
+    is_creator: bool
     participant_status: str
     can_rejoin: bool
+    can_auto_rejoin: bool
     is_intentional_leave: bool
     presenter_user_id: Optional[int] = None
     lock_generation: int = 0

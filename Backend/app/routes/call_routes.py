@@ -970,6 +970,13 @@ async def start_call(
         .with_for_update()
         .all()
     )
+    for prev_call, prev_part in prior_rows:
+        if prev_call.status == "active" and prev_part.status == "joined":
+            raise HTTPException(
+                status_code=409,
+                detail="You are already in an active call. Leave or end it before starting a new call.",
+            )
+
     recon_now = now_ist()
     for prev_call, prev_part in prior_rows:
         if prev_part.status == "joined":
@@ -1987,6 +1994,7 @@ def get_active_call_for_recovery(
     chat = db.query(ChatSession).filter(ChatSession.chat_id == call.chat_id).first()
     is_initiator = int(call.initiated_by) == int(current_user.user_id)
     can_rejoin = is_initiator or participant.status in ("accepted", "joined", "left", "missed")
+    is_intentional_leave = bool(getattr(participant, "intentional_leave", False))
 
     return ActiveCallResponse(
         has_active_call=True,
@@ -2000,9 +2008,11 @@ def get_active_call_for_recovery(
             room_name=call.room_name,
             initiated_by=call.initiated_by,
             initiator_name=initiator.name if initiator else str(call.initiated_by),
+            is_creator=is_initiator,
             participant_status=participant.status,
             can_rejoin=can_rejoin,
-            is_intentional_leave=bool(getattr(participant, "intentional_leave", False)),
+            can_auto_rejoin=bool(can_rejoin and not is_intentional_leave),
+            is_intentional_leave=is_intentional_leave,
             presenter_user_id=call.presenter_user_id,
             lock_generation=int(getattr(call, "screen_share_generation", 0) or 0),
             started_at=call.started_at,

@@ -231,6 +231,9 @@ try:
             ("calls", "screen_share_generation", "ALTER TABLE calls ADD COLUMN screen_share_generation INT NOT NULL DEFAULT 0"),
             ("call_participants", "deleted_at", "ALTER TABLE call_participants ADD COLUMN deleted_at DATETIME NULL"),
             ("call_participants", "intentional_leave", "ALTER TABLE call_participants ADD COLUMN intentional_leave TINYINT(1) NOT NULL DEFAULT 0"),
+            ("chat_messages", "message_type", "ALTER TABLE chat_messages ADD COLUMN message_type VARCHAR(30) NOT NULL DEFAULT 'text'"),
+            ("chat_messages", "is_system_message", "ALTER TABLE chat_messages ADD COLUMN is_system_message TINYINT(1) NOT NULL DEFAULT 0"),
+            ("chat_messages", "call_id", "ALTER TABLE chat_messages ADD COLUMN call_id INT NULL"),
         ):
             col_result = conn.execute(
                 text(
