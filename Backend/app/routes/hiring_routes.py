@@ -14,14 +14,17 @@ from app.schemas.hiring_schema import (
     SocialMediaPost,
     CandidateShortlist,
     CandidateStatusUpdate,
+    HiringNotificationOut,
 )
 from app.db.database import get_db
 from app.dependencies import get_current_user, get_tenant_scope, require_roles
 from app.enums import RoleEnum
 from app.db.models.hiring import Vacancy, Candidate
 from app.db.models.interview import Interview
+from app.db.models.notification import HiringNotification
 from app.db.models.user import User
 from app.schemas.interview_schema import InterviewCreate
+from app.utils.timezone import now_ist, now_ist_aware
 from datetime import datetime, timedelta
 import json
 import os
@@ -115,6 +118,22 @@ def create_vacancy(
     db.add(db_vacancy)
     db.commit()
     db.refresh(db_vacancy)
+
+    try:
+        db.add(
+            HiringNotification(
+                user_id=current_user.user_id,
+                vacancy_id=db_vacancy.vacancy_id,
+                notification_type="vacancy_created",
+                title="New Vacancy Created",
+                message=f"Vacancy '{db_vacancy.title}' was created.",
+                is_read=False,
+                created_at=now_ist(),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     
     # Get candidates count
     candidates_count = db.query(func.count(Candidate.candidate_id)).filter(
@@ -202,7 +221,7 @@ def update_vacancy(
     for field, value in update_data.items():
         setattr(vacancy, field, value)
     
-    vacancy.updated_at = datetime.now()
+    vacancy.updated_at = now_ist_aware()
     db.commit()
     db.refresh(vacancy)
     
@@ -267,7 +286,7 @@ def post_to_social_media(
         existing_links.update(post_data.links)
         vacancy.social_media_links = json.dumps(existing_links)
     
-    vacancy.updated_at = datetime.now()
+    vacancy.updated_at = now_ist_aware()
     db.commit()
     db.refresh(vacancy)
     
@@ -297,7 +316,6 @@ def create_candidate(
     expected_salary: Optional[str] = Form(None, description="Expected salary"),
     notice_period: Optional[str] = Form(None, description="Notice period"),
     source: Optional[str] = Form(None, description="Application source"),
-    resume_url: Optional[str] = Form(None, description="Resume URL (if already hosted)"),
     resume: Optional[UploadFile] = File(None),
     current_user: User = Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
@@ -317,7 +335,6 @@ def create_candidate(
         "expected_salary": expected_salary,
         "notice_period": notice_period,
         "source": source,
-        "resume_url": resume_url,
     }
 
     try:
@@ -367,17 +384,35 @@ def create_candidate(
         raise HTTPException(status_code=404, detail="Vacancy not found")
     
     # Handle resume upload
-    final_resume_url = candidate_obj.resume_url
+    final_resume_url = None
+
     if resume:
-        # Save resume file (simplified - in production, use proper file storage)
+        file_extension = os.path.splitext(resume.filename or "")[1].lower()
+
+        if file_extension != ".pdf":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid resume format. Only PDF files are allowed."
+            )
+
+        content = resume.file.read()
+
+        if not content.startswith(b"%PDF-"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid PDF document."
+            )
+
         upload_dir = "uploads/resumes"
         os.makedirs(upload_dir, exist_ok=True)
+
         file_path = f"{upload_dir}/{candidate_obj.vacancy_id}_{candidate_obj.email}_{resume.filename}"
+
         with open(file_path, "wb") as buffer:
-            content = resume.file.read()
             buffer.write(content)
+
         final_resume_url = f"/{file_path}"
-    
+
     db_candidate = Candidate(
         **candidate_obj.model_dump(exclude={"resume_url"}),
         resume_url=final_resume_url,
@@ -387,7 +422,7 @@ def create_candidate(
     db.add(db_candidate)
     db.commit()
     db.refresh(db_candidate)
-    
+
     result = CandidateOutNoInterview.model_validate(db_candidate)
     result.vacancy_title = vacancy.title
     result.vacancy_department = vacancy.department
@@ -540,47 +575,75 @@ def get_candidate_resume(
 @router.put("/candidates/{candidate_id}/resume", response_model=CandidateOutNoInterview)
 def update_candidate_resume(
     candidate_id: int,
-    resume: Optional[UploadFile] = File(None),
-    resume_url: Optional[str] = Form(None, description="External resume URL"),
+    resume: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
     db: Session = Depends(get_db)
 ):
-    """Update a candidate's resume, either via file upload or external URL."""
-    candidate = _candidate_scope_query(db, scope).filter(Candidate.candidate_id == candidate_id).first()
-    if not candidate:
-        raise HTTPException(status_code=404, detail="Candidate not found")
-    vacancy = _vacancy_scope_query(db, scope).filter(Vacancy.vacancy_id == candidate.vacancy_id).first()
+    """Update a candidate's resume. Only PDF files are allowed."""
 
-    # Ensure exactly one of resume or resume_url is provided
-    if (resume is None and not resume_url) or (resume is not None and resume_url):
+    candidate = _candidate_scope_query(db, scope).filter(
+        Candidate.candidate_id == candidate_id
+    ).first()
+
+    if not candidate:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provide exactly one of 'resume' file or 'resume_url'"
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Candidate not found"
         )
 
-    final_resume_url = resume_url
+    vacancy = _vacancy_scope_query(db, scope).filter(
+        Vacancy.vacancy_id == candidate.vacancy_id
+    ).first()
 
-    # Handle resume file upload if provided
-    if resume is not None:
-        upload_dir = "uploads/resumes"
-        os.makedirs(upload_dir, exist_ok=True)
-        file_path = f"{upload_dir}/{candidate.vacancy_id}_{candidate.email}_{resume.filename}"
-        with open(file_path, "wb") as buffer:
-            content = resume.file.read()
-            buffer.write(content)
-        final_resume_url = f"/{file_path}"
+    # Validate resume filename
+    filename = resume.filename or ""
 
-    candidate.resume_url = final_resume_url
-    candidate.updated_at = datetime.now()
+    if "://" in filename or filename.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid resume URL. Please upload a PDF file."
+        )
+
+    # Validate file extension
+    file_extension = os.path.splitext(resume.filename or "")[1].lower()
+
+    if file_extension != ".pdf":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid resume format. Only PDF files are allowed."
+        )
+
+    # Validate actual PDF content
+    content = resume.file.read()
+
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid PDF document."
+        )
+
+    # Save resume
+    upload_dir = "uploads/resumes"
+    os.makedirs(upload_dir, exist_ok=True)
+
+    file_path = f"{upload_dir}/{candidate.vacancy_id}_{candidate.email}_{resume.filename}"
+
+    with open(file_path, "wb") as buffer:
+        buffer.write(content)
+
+    candidate.resume_url = f"/{file_path}"
+    candidate.updated_at = now_ist_aware()
+
     db.commit()
     db.refresh(candidate)
 
     result = CandidateOutNoInterview.model_validate(candidate)
+
     if vacancy:
         result.vacancy_title = vacancy.title
         result.vacancy_department = vacancy.department
-    
+
     return result
 
 # @router.post("/candidates/{candidate_id}/shortlist", response_model=CandidateOut)
@@ -796,9 +859,26 @@ def update_candidate_status(
     # Update status
     candidate.status = new_status
     
-    candidate.updated_at = datetime.now()
+    candidate.updated_at = now_ist_aware()
     db.commit()
     db.refresh(candidate)
+
+    try:
+        db.add(
+            HiringNotification(
+                user_id=current_user.user_id,
+                vacancy_id=candidate.vacancy_id,
+                candidate_id=candidate.candidate_id,
+                notification_type="candidate_status_updated",
+                title="Candidate Status Updated",
+                message=f"Candidate '{candidate.name}' status updated to '{new_status}'.",
+                is_read=False,
+                created_at=now_ist(),
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     
     result = CandidateOutNoInterview.model_validate(candidate)
     if vacancy:
@@ -913,9 +993,12 @@ def update_candidate(
             )
 
     for field, value in update_data.items():
+        if field == "resume_url" and value is not None:
+            value = str(value)
+
         setattr(candidate, field, value)
-    
-    candidate.updated_at = datetime.now()
+
+    candidate.updated_at = now_ist_aware()
     db.commit()
     db.refresh(candidate)
     
@@ -943,4 +1026,46 @@ def delete_candidate(
     db.delete(candidate)
     db.commit()
     return None
+
+
+@router.get("/notifications", response_model=List[HiringNotificationOut])
+def get_hiring_notifications(
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Get hiring notifications for the current Admin/HR user."""
+    return (
+        db.query(HiringNotification)
+        .filter(HiringNotification.user_id == current_user.user_id)
+        .order_by(HiringNotification.created_at.desc())
+        .all()
+    )
+
+
+@router.put("/notifications/{notification_id}/read", response_model=HiringNotificationOut)
+def mark_hiring_notification_read(
+    notification_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Mark a hiring notification as read."""
+    notification = (
+        db.query(HiringNotification)
+        .filter(
+            HiringNotification.notification_id == notification_id,
+            HiringNotification.user_id == current_user.user_id,
+        )
+        .first()
+    )
+    if not notification:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Hiring notification not found",
+        )
+    notification.is_read = True
+    db.commit()
+    db.refresh(notification)
+    return notification
 

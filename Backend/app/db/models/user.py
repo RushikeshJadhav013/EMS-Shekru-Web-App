@@ -39,6 +39,7 @@ class User(Base):
     # Make gender mandatory with a sane default ("other") to avoid NULLs
     gender = Column(String(50), nullable=False, default="other")
     phone = Column(String(20), nullable=True)
+    alternate_phone = Column(String(20), nullable=True)
     address = Column(Text, nullable=True)
     manager_id = Column(Integer, nullable=True)  # ✅ Added: Reporting manager user ID
 
@@ -89,6 +90,21 @@ class User(Base):
     meeting_notifications = relationship("MeetingNotification", back_populates="user", cascade="all, delete-orphan")
     chat_notifications = relationship("ChatNotification", foreign_keys="ChatNotification.user_id", back_populates="user", cascade="all, delete-orphan")
     company_holiday_notifications = relationship("CompanyHolidayNotification", back_populates="user", cascade="all, delete-orphan")
+    expense_notifications = relationship(
+        "ExpenseNotification",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    attendance_notifications = relationship(
+        "AttendanceNotification",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    hiring_notifications = relationship(
+        "HiringNotification",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
 
     # Chat-related relationships
     created_chat_sessions = relationship(

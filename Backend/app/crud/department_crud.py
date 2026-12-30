@@ -121,6 +121,14 @@ def _count_employees_in_department(users: Iterable[User], *, department_name: st
     return count
 
 
+def _normalize_required_text(value: Optional[str], field_label: str) -> str:
+    """Trim and require a non-empty value for mandatory department fields."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_label} is required")
+    return cleaned
+
+
 def create_department(db: Session, dept_in: DepartmentCreate, *, company_id: int, branch_id: int | None) -> Department:
     cid = int(company_id)
     if dept_in.manager_id is not None and _get_user_in_scope(
@@ -128,7 +136,8 @@ def create_department(db: Session, dept_in: DepartmentCreate, *, company_id: int
     ) is None:
         raise ValueError("Manager not in tenant scope")
 
-    code = (dept_in.code or "").strip()
+    name = _normalize_required_text(dept_in.name, "Department name")
+    code = _normalize_required_text(dept_in.code, "Department code")
     if (
         db.query(Department)
         .filter(Department.company_id == cid, func.lower(Department.code) == code.lower())
@@ -140,11 +149,11 @@ def create_department(db: Session, dept_in: DepartmentCreate, *, company_id: int
 
     employee_count = dept_in.employee_count
     if employee_count is None:
-        employee_count = _count_employees_in_department(users, department_name=dept_in.name)
+        employee_count = _count_employees_in_department(users, department_name=name)
 
     db_dept = Department(
         company_id=cid,
-        name=dept_in.name,
+        name=name,
         code=code,
         manager_id=dept_in.manager_id,
         description=dept_in.description,
@@ -173,9 +182,11 @@ def update_department(
         if _get_user_in_scope(db, int(data["manager_id"]), company_id=cid, branch_id=branch_id) is None:
             raise ValueError("Manager not in tenant scope")
 
-    new_code = data.get("code")
-    if new_code is not None:
-        code = str(new_code).strip()
+    if "name" in data:
+        data["name"] = _normalize_required_text(data["name"], "Department name")
+
+    if "code" in data:
+        code = _normalize_required_text(data["code"], "Department code")
         existing = (
             db.query(Department)
             .filter(

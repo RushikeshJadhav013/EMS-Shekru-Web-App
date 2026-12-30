@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import Literal, Optional, List
 
 from pydantic import BaseModel, field_validator, model_validator
+from app.utils.timezone import ISTDateTime
 
 RuleType = Literal["FIXED", "PERCENTAGE"]
 SpecialType = Literal["FIXED", "BALANCING"]
@@ -184,9 +185,9 @@ class CompanySalaryStructureBulkStatusUpdate(BaseModel):
 class CompanySalaryStructureOut(CompanySalaryStructureCreate):
     structure_id: int
     company_id: int
-    created_at: datetime
+    created_at: ISTDateTime
     created_by: Optional[int] = None
-    updated_at: Optional[datetime] = None
+    updated_at: Optional[ISTDateTime] = None
     updated_by: Optional[int] = None
 
     class Config:

@@ -21,6 +21,8 @@ class Meeting(Base):
     description = Column(Text, nullable=True)
     start_time = Column(DateTime, nullable=True)
     end_time = Column(DateTime, nullable=True)
+    reminder_minutes = Column(Integer, nullable=True)
+    reminder_sent_at = Column(DateTime, nullable=True)
     meeting_url = Column(String(1024), nullable=False)
 
     # Optional: project-linked meeting (used by /projects/{project_id}/meetings endpoints)

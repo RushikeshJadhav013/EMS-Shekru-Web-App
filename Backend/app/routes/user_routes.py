@@ -1,15 +1,22 @@
+from app.services.email_service import send_employee_email
+from uuid import uuid4
+from app.db.models.employee_email_history import EmployeeEmailHistory
+from app.db.models.project import Project
+from app.db.models.project_member import ProjectMember
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional, Union, Literal
 from pathlib import Path
-from app.utils.employee_status import is_ex_employee
+from app.utils.employee_status import is_ex_employee, is_current_month_joinee
 from app.schemas.user_schema import (
     UserCreate,
     UserOut,
     UpdateRoleSchema,
     UpdateStatusSchema,
     BulkUpdateStatusSchema,
+    EmployeeEmailRequest,
+    validate_address_text,
     validate_employment_dates,
     EMPLOYMENT_DATE_ORDER_MESSAGE,
     user_validation_error_message,
@@ -33,6 +40,7 @@ from app.crud.user_crud import (
     export_users_pdf,
     export_users_csv,
 )
+from app.crud.department_crud import list_departments
 from app.db.database import get_db
 from app.dependencies import require_roles, get_current_user, get_tenant_scope
 from app.enums import GenderEnum, RoleEnum
@@ -95,6 +103,27 @@ def _build_user_create(**data) -> UserCreate:
         ) from None
 
 
+def _validate_employee_id_format(employee_id: Optional[str]) -> str:
+    """Validate employee ID format: alphanumeric only (no special chars or spaces), not string-only (must contain numbers)."""
+    if not employee_id or not str(employee_id).strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Employee ID cannot be empty",
+        )
+    val = str(employee_id).strip()
+    if ' ' in val or not re.fullmatch(r'^[a-zA-Z0-9]+$', val):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Employee ID must contain only alphanumeric characters without special characters or spaces",
+        )
+    if not re.search(r'\d', val):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Employee ID cannot contain only letters. It must contain at least one number",
+        )
+    return val
+
+
 def _sanitize_user_record(user: User) -> dict:
     data = UserOut.model_validate(user).model_dump()
     if data.get("profile_photo") and not _profile_photo_exists(data["profile_photo"]):
@@ -107,9 +136,331 @@ def _sanitize_users_response(payload: Union[User, List[User]]) -> Union[dict, Li
         return [_sanitize_user_record(item) for item in payload]
     return _sanitize_user_record(payload)
 
+def _get_email_eligible_recipients(
+    db: Session,
+    current_user: User,
+    scope: dict,
+    project_id: Optional[int] = None,
+):
+    """
+    Return eligible active recipients for Admin/HR.
+    Admin: HR, Manager, Team Lead, Employee
+    HR: Manager, Team Lead, Employee
+    """
+
+    if current_user.role == RoleEnum.ADMIN:
+        allowed_roles = {
+            RoleEnum.HR,
+            RoleEnum.MANAGER,
+            RoleEnum.TEAM_LEAD,
+            RoleEnum.EMPLOYEE,
+        }
+    elif current_user.role == RoleEnum.HR:
+        allowed_roles = {
+            RoleEnum.MANAGER,
+            RoleEnum.TEAM_LEAD,
+            RoleEnum.EMPLOYEE,
+        }
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only Admin and HR can access email recipients",
+        )
+
+    # Existing company/branch scoped employee list
+    employees = list_users_scoped(
+        db,
+        scope["company_id"],
+        scope.get("branch_id"),
+    )
+
+    employees = [
+        employee
+        for employee in employees
+        if employee.user_id != current_user.user_id
+        and employee.role in allowed_roles
+        and employee.is_active is True
+        and not is_ex_employee(employee)
+        and employee.email
+    ]
+
+    # Optional project-wise filtering
+    if project_id is not None:
+        project = (
+            db.query(Project)
+            .filter(
+                Project.project_id == project_id,
+                Project.company_id == scope["company_id"],
+                Project.is_active.is_(True),
+            )
+            .first()
+        )
+
+        if not project:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Active project not found in your company",
+            )
+
+        if (
+            scope.get("branch_id") is not None
+            and project.branch_id != scope.get("branch_id")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Project not found in your branch",
+            )
+
+        eligible_ids = {employee.user_id for employee in employees}
+
+        member_ids = {
+            row[0]
+            for row in (
+                db.query(ProjectMember.user_id)
+                .filter(
+                    ProjectMember.project_id == project_id,
+                    ProjectMember.is_active.is_(True),
+                    ProjectMember.removed_at.is_(None),
+                    ProjectMember.user_id.in_(eligible_ids),
+                )
+                .distinct()
+                .all()
+            )
+        } if eligible_ids else set()
+
+        employees = [
+            employee
+            for employee in employees
+            if employee.user_id in member_ids
+        ]
+
+    return employees
+
+def _find_phone_conflict(
+    db: Session,
+    digits: str,
+    exclude_user_id: Optional[int] = None,
+    label: str = "Phone number",
+) -> Optional[str]:
+    """Return a conflict message if digits match any User/SuperAdmin/Company/Branch phone."""
+    existing_user = get_user_by_phone(db, digits)
+    if existing_user and (exclude_user_id is None or existing_user.user_id != exclude_user_id):
+        return f"{label} already exists. Please enter a unique phone number."
+    if db.query(SuperAdmin).filter(SuperAdmin.contact_no == digits).first():
+        return f"{label} is already used by a super admin."
+    if db.query(Company).filter(Company.contact_number == digits).first():
+        return f"{label} is already used by a company."
+    if db.query(CompanyBranch).filter(CompanyBranch.contact_number == digits).first():
+        return f"{label} is already used by a company branch."
+    return None
+
+
+def _ensure_phone_available(
+    db: Session,
+    digits: str,
+    exclude_user_id: Optional[int] = None,
+    label: str = "Phone number",
+) -> None:
+    """Raise HTTP 409 when a phone number is already in use."""
+    conflict = _find_phone_conflict(
+        db, digits, exclude_user_id=exclude_user_id, label=label
+    )
+    if conflict:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=conflict)
+
+
+def _normalize_optional_phone_form(
+    value: Optional[str],
+    *,
+    field_label: str = "Phone number",
+    require_valid_format: bool = False,
+) -> Optional[str]:
+    """Normalize form phone input; optionally validate 10-digit [6-9] format."""
+    if value is None or not str(value).strip():
+        return None
+    digits = re.sub(r"[^0-9]", "", str(value).strip())
+    if require_valid_format and not re.fullmatch(r"[6-9]\d{9}", digits):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_label} must be exactly 10 digits and start with 6, 7, 8, or 9",
+        )
+    return digits
 
 
 router = APIRouter(prefix="/employees", tags=["Employees"])
+
+@router.get("/email/recipients", summary="Get employees available for email")
+def get_email_recipients(
+    project_id: Optional[int] = Query(
+        None,
+        description="Optional project ID to filter active project members",
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
+    scope: dict = Depends(get_tenant_scope),
+):
+    employees = _get_email_eligible_recipients(
+        db=db,
+        current_user=current_user,
+        scope=scope,
+        project_id=project_id,
+    )
+
+    return {
+        "total": len(employees),
+        "recipients": [
+            {
+                "user_id": employee.user_id,
+                "name": employee.name,
+                "email": employee.email,
+                "role": employee.role.value
+                if hasattr(employee.role, "value")
+                else employee.role,
+                "department": employee.department,
+                "designation": employee.designation,
+            }
+            for employee in employees
+        ],
+    }
+
+
+
+@router.post("/send-email", summary="Send email to selected employees")
+def send_email_to_employees(
+    payload: EmployeeEmailRequest,
+    project_id: Optional[int] = Query(
+        None,
+        description="Optional project ID to restrict recipients"
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
+    scope: dict = Depends(get_tenant_scope),
+):
+    eligible_employees = _get_email_eligible_recipients(
+        db=db,
+        current_user=current_user,
+        scope=scope,
+        project_id=project_id,
+    )
+
+    eligible_by_id = {
+        employee.user_id: employee
+        for employee in eligible_employees
+    }
+
+    requested_ids = payload.recipient_ids
+
+    invalid_ids = [
+        user_id for user_id in requested_ids
+        if user_id not in eligible_by_id
+    ]
+
+    if invalid_ids:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "message": "You are not allowed to send email to these recipients",
+                "invalid_recipient_ids": invalid_ids,
+            },
+        )
+
+    batch_id = str(uuid4())
+    sent_ids = []
+    failed_ids = []
+
+    try:
+        for user_id in requested_ids:
+            employee = eligible_by_id[user_id]
+
+            success = send_employee_email(
+                email=employee.email,
+                subject=payload.subject,
+                message=payload.message,
+            )
+
+            email_status = "SENT" if success else "FAILED"
+
+            db.add(
+                EmployeeEmailHistory(
+                    company_id=scope["company_id"],
+                    sender_id=current_user.user_id,
+                    recipient_id=employee.user_id,
+                    recipient_email=employee.email,
+                    subject=payload.subject,
+                    message=payload.message,
+                    status=email_status,
+                    batch_id=batch_id,
+                )
+            )
+
+            if success:
+                sent_ids.append(user_id)
+            else:
+                failed_ids.append(user_id)
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Email history could not be saved",
+        )
+
+    return {
+        "message": "Email sending process completed",
+        "batch_id": batch_id,
+        "total_recipients": len(requested_ids),
+        "sent_count": len(sent_ids),
+        "failed_count": len(failed_ids),
+        "sent_recipient_ids": sent_ids,
+        "failed_recipient_ids": failed_ids,
+    }
+
+
+@router.get("/email/history", summary="Admin/HR Email History")
+def get_employee_email_history(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
+    scope: dict = Depends(get_tenant_scope),
+):
+    history = (
+        db.query(EmployeeEmailHistory)
+        .filter(
+            EmployeeEmailHistory.sender_id == current_user.user_id,
+            EmployeeEmailHistory.company_id == scope["company_id"],
+        )
+        .order_by(
+            EmployeeEmailHistory.sent_at.desc(),
+            EmployeeEmailHistory.id.desc(),
+        )
+        .all()
+    )
+
+    return {
+        "total": len(history),
+        "history": [
+            {
+                "id": item.id,
+                "batch_id": item.batch_id,
+                "sender_id": item.sender_id,
+                "recipient_id": item.recipient_id,
+                "recipient_email": item.recipient_email,
+                "subject": item.subject,
+                "message": item.message,
+                "status": item.status,
+                "sent_at": item.sent_at,
+            }
+            for item in history
+        ],
+    }
+
 
 # ✅ Public: Register a new employee
 @router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
@@ -117,20 +468,20 @@ def register_employee(
     name: str = Form(...),
     email: EmailStr = Form(...),
     employee_id: str = Form(...),
-    department: Optional[str] = Form(None),
-    designation: Optional[str] = Form(None),
-    phone: Optional[str] = Form(None),
-    address: Optional[str] = Form(None),
-    role: Optional[RoleEnum] = Form(RoleEnum.EMPLOYEE),
-    # Make gender mandatory on user registration
+    department: str = Form(...),
+    designation: str = Form(...),
+    phone: str = Form(...),
+    alternate_phone: Optional[str] = Form(None),
+    address: str = Form(...),
+    role: RoleEnum = Form(RoleEnum.EMPLOYEE),
     gender: str = Form(...),
     resignation_date: Optional[datetime] = Form(None),
-    joining_date: Optional[datetime] = Form(None),
-    pan_card: Optional[str] = Form(None),
-    aadhar_card: Optional[str] = Form(None),
-    shift_type: Optional[str] = Form(None),
-    employee_type: Optional[str] = Form(None),
-    manager_id: Optional[int] = Form(None),  # ✅ Added
+    joining_date: datetime = Form(...),
+    pan_card: str = Form(...),
+    aadhar_card: str = Form(...),
+    shift_type: str = Form(...),
+    employee_type: str = Form(...),
+    manager_id: Optional[int] = Form(None),
     profile_photo: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -138,7 +489,7 @@ def register_employee(
 ):
 
     email = email.strip().lower()
-    employee_id = employee_id.strip()
+    employee_id = _validate_employee_id_format(employee_id)
     pan_card = pan_card.strip().upper() if pan_card else None
     aadhar_card = aadhar_card.strip() if aadhar_card else None
     
@@ -192,45 +543,23 @@ def register_employee(
             detail=f"Employee already exists with ID '{employee_id}'",
         )
 
-    # Check for duplicate phone number
-    if phone and phone.strip():
-        normalized_phone = re.sub(r'[^0-9]', '', phone.strip())
-        existing_phone = get_user_by_phone(db, normalized_phone)
-        if existing_phone:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number already exists. Please enter a unique phone number.",
-            )
-        existing_super_admin_contact = (
-            db.query(SuperAdmin)
-            .filter(SuperAdmin.contact_no == normalized_phone)
-            .first()
+    # Check for duplicate phone number and alternate phone number
+    normalized_phone = _normalize_optional_phone_form(phone, field_label="Phone number")
+    if normalized_phone:
+        _ensure_phone_available(db, normalized_phone, label="Phone number")
+
+    normalized_alt_phone = _normalize_optional_phone_form(
+        alternate_phone, field_label="Alternate phone number"
+    )
+    if normalized_phone and normalized_alt_phone and normalized_phone == normalized_alt_phone:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Alternate phone number cannot be the same as primary phone number",
         )
-        if existing_super_admin_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a super admin.",
-            )
-        existing_company_contact = (
-            db.query(Company)
-            .filter(Company.contact_number == normalized_phone)
-            .first()
+    if normalized_alt_phone:
+        _ensure_phone_available(
+            db, normalized_alt_phone, label="Alternate phone number"
         )
-        if existing_company_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company.",
-            )
-        existing_branch_contact = (
-            db.query(CompanyBranch)
-            .filter(CompanyBranch.contact_number == normalized_phone)
-            .first()
-        )
-        if existing_branch_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company branch.",
-            )
 
     if pan_card:
         duplicate_pan = get_user_by_pan_card(db, pan_card)
@@ -249,7 +578,7 @@ def register_employee(
             )
 
     profile_photo_path = None
-    if profile_photo:
+    if profile_photo and profile_photo.filename:
         # Create a directory to store profile photos if it doesn't exist
         UPLOAD_DIR = "static/profile_photos"
         os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -285,6 +614,7 @@ def register_employee(
         department=department_normalized,
         designation=designation,
         phone=phone,
+        alternate_phone=alternate_phone,
         address=address,
         role=role,
         gender=gender_value,
@@ -321,6 +651,9 @@ def register_employee(
 # @router.get("/", response_model=List[UserOut])
 # def get_all_employees(
 #     db: Session = Depends(get_db),
+
+
+
 #     _: RoleEnum = Depends(require_roles([RoleEnum.ADMIN, RoleEnum.HR])),
 #     search: Optional[str] = Query(None, description="Search by name, email or department"),
 #     department: Optional[str] = Query(None, description="Filter by department"),
@@ -352,10 +685,10 @@ def get_all_employees_public(
     search: Optional[str] = Query(None, description="Search by name, email or department"),
     department: Optional[str] = Query(None, description="Filter by department"),
     role: Optional[RoleEnum] = Query(None, description="Filter by role"),
-    is_active: Literal["true", "false", "all", "ex-employee"] = Query(
+    is_active: Literal["true", "false", "all", "ex-employee", "joinee"] = Query(
         "all",
-        description="Filter by status: 'true', 'false', 'ex-employee', or 'all' (default)",
-    )
+        description="Filter by status: 'true', 'false', 'ex-employee', 'joinee' (active current-month joinees), or 'all' (default)",
+    ),
 ):
     """
     Get all employees with role-based access control.
@@ -417,13 +750,16 @@ def get_all_employees_public(
             detail="Employees cannot access the employee directory"
         )
 
-    # Apply search filter
+    # Apply search filter across name, email, department, employee_id, and designation
     if search:
+        search_lower = search.strip().lower()
         employees = [
             emp for emp in employees
-            if search.lower() in emp.name.lower()
-            or search.lower() in emp.email.lower()
-            or (emp.department and search.lower() in emp.department.lower())
+            if (emp.name and search_lower in emp.name.lower())
+            or (emp.email and search_lower in emp.email.lower())
+            or (emp.department and search_lower in emp.department.lower())
+            or (emp.employee_id and search_lower in emp.employee_id.lower())
+            or (emp.designation and search_lower in emp.designation.lower())
         ]
 
     # Apply department filter
@@ -464,6 +800,8 @@ def get_all_employees_public(
     # Apply status filter. Ex-employees are exclusive and excluded from other status buckets.
     if is_active == "ex-employee":
         employees = [emp for emp in employees if is_ex_employee(emp)]
+    elif is_active == "joinee":
+        employees = [emp for emp in employees if is_current_month_joinee(emp)]
     elif is_active == "all":
         employees = [emp for emp in employees if not is_ex_employee(emp)]
     else:
@@ -527,6 +865,7 @@ def update_employee(
     department: Optional[str] = Form(None),
     designation: Optional[str] = Form(None),
     phone: Optional[str] = Form(None),
+    alternate_phone: Optional[str] = Form(None),
     address: Optional[str] = Form(None),
     role: Optional[RoleEnum] = Form(RoleEnum.EMPLOYEE),
     gender: str = Form(...),
@@ -582,80 +921,50 @@ def update_employee(
             )
 
     # Check for duplicate employee_id (excluding current user)
-    if employee_id and employee_id.strip():
-        existing_employee = get_user_by_employee_id(db, employee_id.strip())
-        if existing_employee and existing_employee.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Employee already exists with ID '{employee_id}'",
-            )
+    employee_id = _validate_employee_id_format(employee_id)
+    existing_employee = get_user_by_employee_id(db, employee_id)
+    if existing_employee and existing_employee.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Employee already exists with ID '{employee_id}'",
+        )
 
     # Validate phone format and check for duplicate phone number (excluding current employee)
-    digits = None
-    if phone and phone.strip():
-        digits = re.sub(r'[^0-9]', '', phone)
-        if not re.fullmatch(r'[6-9]\d{9}', digits):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Phone number must be exactly 10 digits and start with 6, 7, 8, or 9",
-            )
-        existing_phone = get_user_by_phone(db, digits)
-        if existing_phone and existing_phone.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number already exists. Please enter a unique phone number.",
-            )
-        existing_super_admin_contact = (
-            db.query(SuperAdmin)
-            .filter(SuperAdmin.contact_no == digits)
-            .first()
+    digits = _normalize_optional_phone_form(
+        phone, field_label="Phone number", require_valid_format=True
+    )
+    if digits:
+        _ensure_phone_available(
+            db, digits, exclude_user_id=user_id, label="Phone number"
         )
-        if existing_super_admin_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a super admin.",
-            )
-        existing_company_contact = (
-            db.query(Company)
-            .filter(Company.contact_number == digits)
-            .first()
+
+    alt_digits: Optional[str] = None
+    if alternate_phone is not None:
+        alt_digits = _normalize_optional_phone_form(
+            alternate_phone,
+            field_label="Alternate phone number",
+            require_valid_format=True,
         )
-        if existing_company_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company.",
+        if alt_digits:
+            _ensure_phone_available(
+                db, alt_digits, exclude_user_id=user_id, label="Alternate phone number"
             )
-        existing_branch_contact = (
-            db.query(CompanyBranch)
-            .filter(CompanyBranch.contact_number == digits)
-            .first()
+
+    effective_primary = digits if digits is not None else _normalize_optional_phone_form(phone)
+    effective_alt = alt_digits if alternate_phone is not None else employee.alternate_phone
+    if effective_primary and effective_alt and effective_primary == effective_alt:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Alternate phone number cannot be the same as primary phone number",
         )
-        if existing_branch_contact:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phone number is already used by a company branch.",
-            )
-    # Validate address (no emojis)
+    # Validate address (no emojis, not numbers-only)
     if address and address.strip():
-        addr = address.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
+        try:
+            address = validate_address_text(address)
+        except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Address must not contain emojis",
+                detail=str(exc),
             )
 
     # Check for duplicate PAN card (excluding current employee)
@@ -706,6 +1015,8 @@ def update_employee(
     employee.designation = designation
     # store normalized digits if provided
     employee.phone = digits if digits is not None else phone
+    if alternate_phone is not None:
+        employee.alternate_phone = alt_digits
     employee.address = address
     
     # ✅ Only Admin/HR can change roles with restrictions
@@ -932,14 +1243,88 @@ def _validate_export_target_user(
         )
 
 
+def _get_valid_company_departments(db: Session, scope: dict) -> dict[str, str]:
+    """Return {lowercase_name: display_name} of valid departments in tenant scope."""
+    valid: dict[str, str] = {}
+    for dept in list_departments(
+        db,
+        company_id=int(scope["company_id"]),
+        branch_id=scope.get("branch_id"),
+    ):
+        name = (getattr(dept, "name", None) or "").strip()
+        if name:
+            valid.setdefault(name.lower(), name)
+
+    for user in list_users_scoped(db, scope["company_id"], scope.get("branch_id")):
+        for token in department_tokens_lower(getattr(user, "department", None)):
+            if token and token not in valid:
+                valid[token] = normalize_department_string(token) or token
+    return valid
+
+
+def _resolve_export_filters(
+    db: Session,
+    current_user: User,
+    scope: dict,
+    *,
+    user_id: Optional[int],
+    department: Optional[str],
+    role: Optional[RoleEnum],
+) -> tuple[Optional[List[str]], Optional[str], List[int], List[RoleEnum]]:
+    """Validate export filters and return (department_filters, role_value, exclude_user_ids, exclude_roles)."""
+    if user_id is not None:
+        _validate_export_target_user(db, user_id, current_user, scope)
+
+    department_filters: Optional[List[str]] = None
+    if department is not None:
+        tokens = [p.strip() for p in department.split(",") if p and p.strip()]
+        if not tokens:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="At least one non-empty department value must be provided when using the department filter",
+            )
+        valid_depts = _get_valid_company_departments(db, scope)
+        invalid = [t for t in tokens if t.lower() not in valid_depts]
+        if invalid:
+            available = ", ".join(sorted(valid_depts.values())) if valid_depts else "none"
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid department(s): {', '.join(invalid)}. Valid company departments: {available}",
+            )
+        department_filters = tokens
+
+    role_value: Optional[str] = None
+    if role is not None:
+        if current_user.role == RoleEnum.ADMIN and role == RoleEnum.ADMIN:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin role filter is not allowed for Admin users",
+            )
+        if current_user.role == RoleEnum.HR and role in {RoleEnum.ADMIN, RoleEnum.HR}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin and HR role filters are not allowed for HR users",
+            )
+        role_value = role.value
+
+    exclude_user_ids = [current_user.user_id]
+    exclude_roles: List[RoleEnum] = []
+    if current_user.role == RoleEnum.ADMIN:
+        exclude_roles.append(RoleEnum.ADMIN)
+    elif current_user.role == RoleEnum.HR:
+        exclude_roles.extend([RoleEnum.ADMIN, RoleEnum.HR])
+
+    return department_filters, role_value, exclude_user_ids, exclude_roles
+
+
 @router.get("/export/pdf", summary="Download user details as PDF with optional filters")
 def download_users_pdf(
     user_id: Optional[int] = Query(None, description="Export a single employee by user ID"),
     department: Optional[str] = Query(
         None,
-        description="Filter by department. Supports comma-separated values (e.g. 'Sales,HR,IT'). Matches users who have at least one of these departments."
+        description="Filter by valid company department name(s). Supports comma-separated values (e.g. 'Sales,HR,IT'). Use /{company_slug}/departments/names for dropdown options."
     ),
-    role: Optional[str] = Query(None, description="Filter by role (e.g., ADMIN, HR, MANAGER, EMPLOYEE)"),
+    role: Optional[RoleEnum] = Query(None, description="Filter by role"),
     designation: Optional[str] = Query(None, description="Filter by designation"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
     db: Session = Depends(get_db),
@@ -955,68 +1340,28 @@ def download_users_pdf(
     - HR: Cannot see admins, self, and other HRs. Cannot filter by ADMIN or HR roles.
     
     Filters:
-    - department: Filter by department name(s). Comma-separated values (e.g. 'Sales,HR'). Matches users who have at least one of these departments (including users with multiple departments).
-    - role: Filter by role (HR, MANAGER, TEAM_LEAD, EMPLOYEE for Admin; MANAGER, TEAM_LEAD, EMPLOYEE for HR)
+    - department: Filter by valid company department name(s). Comma-separated values (e.g. 'Sales,HR').
+    - role: Filter by role (HR, Manager, TeamLead, Employee for Admin; Manager, TeamLead, Employee for HR)
     - designation: Filter by designation
     - status: Filter by active status (true for active, false for inactive)
     - user_id: Export a single employee by database user ID
     
     When no filters are provided, returns the full employee directory.
     """
-    if user_id is not None:
-        _validate_export_target_user(db, user_id, current_user, scope)
-
-    # Parse comma-separated department values
-    department_filters: Optional[List[str]] = None
-    if department:
-        tokens = [p.strip() for p in department.split(",") if p and p.strip()]
-        if not tokens:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one non-empty department value must be provided when using the department filter"
-            )
-        department_filters = tokens
-
-    # Validate role filter based on user's role
-    if role:
-        # Normalize role string to match RoleEnum
-        normalized_role = role.strip().upper()
-        role_enum = None
-        for r in RoleEnum:
-            if r.value.upper() == normalized_role or r.name.upper() == normalized_role:
-                role_enum = r
-                break
-        
-        if role_enum:
-            # Admin cannot filter by ADMIN role
-            if current_user.role == RoleEnum.ADMIN and role_enum == RoleEnum.ADMIN:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin role filter is not allowed for Admin users"
-                )
-            # HR cannot filter by ADMIN or HR roles
-            elif current_user.role == RoleEnum.HR and role_enum in {RoleEnum.ADMIN, RoleEnum.HR}:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin and HR role filters are not allowed for HR users"
-                )
-    
-    # Apply role-based exclusions
-    exclude_user_ids = [current_user.user_id]
-    exclude_roles = []
-    
-    if current_user.role == RoleEnum.ADMIN:
-        # Admin cannot see self and other admins
-        exclude_roles.append(RoleEnum.ADMIN)
-    elif current_user.role == RoleEnum.HR:
-        # HR cannot see admins, self, and other HRs
-        exclude_roles.extend([RoleEnum.ADMIN, RoleEnum.HR])
+    department_filters, role_value, exclude_user_ids, exclude_roles = _resolve_export_filters(
+        db,
+        current_user,
+        scope,
+        user_id=user_id,
+        department=department,
+        role=role,
+    )
     
     try:
         pdf_buffer = export_users_pdf(
             db=db,
             departments=department_filters,
-            role=role,
+            role=role_value,
             designation=designation,
             status=active_status,
             user_id=user_id,
@@ -1032,8 +1377,8 @@ def download_users_pdf(
             filename_parts.append(f"user_{user_id}")
         if department_filters:
             filename_parts.append(f"dept_{'-'.join(department_filters)}")
-        if role:
-            filename_parts.append(f"role_{role}")
+        if role_value:
+            filename_parts.append(f"role_{role_value}")
         if designation:
             filename_parts.append(f"desig_{designation}")
         if active_status is not None:
@@ -1060,9 +1405,9 @@ def download_users_csv(
     user_id: Optional[int] = Query(None, description="Export a single employee by user ID"),
     department: Optional[str] = Query(
         None,
-        description="Filter by department. Supports comma-separated values (e.g. 'Sales,HR,IT'). Matches users who have at least one of these departments."
+        description="Filter by valid company department name(s). Supports comma-separated values (e.g. 'Sales,HR,IT'). Use /{company_slug}/departments/names for dropdown options."
     ),
-    role: Optional[str] = Query(None, description="Filter by role"),
+    role: Optional[RoleEnum] = Query(None, description="Filter by role"),
     active_status: Optional[bool] = Query(None, description="Filter by active status (true/false)", alias="status"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(RoleEnum.ADMIN, RoleEnum.HR)),
@@ -1078,63 +1423,23 @@ def download_users_csv(
     
     Filters:
     - user_id: Export a single employee by database user ID
-    - department: Filter by department name(s). Comma-separated values (e.g. 'Sales,HR'). Matches users who have at least one of these departments (including users with multiple departments).
-    - role: Filter by role (HR, MANAGER, TEAM_LEAD, EMPLOYEE for Admin; MANAGER, TEAM_LEAD, EMPLOYEE for HR)
+    - department: Filter by valid company department name(s). Comma-separated values (e.g. 'Sales,HR').
+    - role: Filter by role (HR, Manager, TeamLead, Employee for Admin; Manager, TeamLead, Employee for HR)
     - status: Filter by active status (true for active, false for inactive)
     """
-    if user_id is not None:
-        _validate_export_target_user(db, user_id, current_user, scope)
-
-    # Parse comma-separated department values
-    department_filters: Optional[List[str]] = None
-    if department:
-        tokens = [p.strip() for p in department.split(",") if p and p.strip()]
-        if not tokens:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="At least one non-empty department value must be provided when using the department filter"
-            )
-        department_filters = tokens
-
-    # Validate role filter based on user's role
-    if role:
-        # Normalize role string to match RoleEnum
-        normalized_role = role.strip().upper()
-        role_enum = None
-        for r in RoleEnum:
-            if r.value.upper() == normalized_role or r.name.upper() == normalized_role:
-                role_enum = r
-                break
-        
-        if role_enum:
-            # Admin cannot filter by ADMIN role
-            if current_user.role == RoleEnum.ADMIN and role_enum == RoleEnum.ADMIN:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin role filter is not allowed for Admin users"
-                )
-            # HR cannot filter by ADMIN or HR roles
-            elif current_user.role == RoleEnum.HR and role_enum in {RoleEnum.ADMIN, RoleEnum.HR}:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin and HR role filters are not allowed for HR users"
-                )
-    
-    # Apply role-based exclusions
-    exclude_user_ids = [current_user.user_id]
-    exclude_roles = []
-    
-    if current_user.role == RoleEnum.ADMIN:
-        # Admin cannot see self and other admins
-        exclude_roles.append(RoleEnum.ADMIN)
-    elif current_user.role == RoleEnum.HR:
-        # HR cannot see admins, self, and other HRs
-        exclude_roles.extend([RoleEnum.ADMIN, RoleEnum.HR])
+    department_filters, role_value, exclude_user_ids, exclude_roles = _resolve_export_filters(
+        db,
+        current_user,
+        scope,
+        user_id=user_id,
+        department=department,
+        role=role,
+    )
     
     csv_buffer = export_users_csv(
         db=db,
         departments=department_filters,
-        role=role,
+        role=role_value,
         status=active_status,
         user_id=user_id,
         exclude_user_ids=exclude_user_ids,
@@ -1149,8 +1454,8 @@ def download_users_csv(
         filename_parts.append(f"user_{user_id}")
     if department_filters:
         filename_parts.append(f"dept_{'-'.join(department_filters)}")
-    if role:
-        filename_parts.append(f"role_{role}")
+    if role_value:
+        filename_parts.append(f"role_{role_value}")
     if active_status is not None:
         filename_parts.append(f"status_{'active' if active_status else 'inactive'}")
     
@@ -1253,8 +1558,9 @@ def get_single_employee(
 # ✅ Real-time validation endpoints for form fields
 @router.get("/validate/phone/{phone}")
 def validate_phone_availability(
-    phone: str, 
+    phone: str,
     exclude_user_id: int = None,
+    primary_phone: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -1275,47 +1581,23 @@ def validate_phone_availability(
             "available": False,
             "message": "Phone number must start with 6, 7, 8, or 9"
         }
-    
-    existing_user = get_user_by_phone(db, digits)
-    if existing_user and (exclude_user_id is None or existing_user.user_id != exclude_user_id):
-        return {
-            "available": False, 
-            "message": "Phone number already exists. Please enter a unique phone number."
-        }
-
-    existing_super_admin_contact = (
-        db.query(SuperAdmin)
-        .filter(SuperAdmin.contact_no == digits)
-        .first()
-    )
-    if existing_super_admin_contact:
+    if not re.fullmatch(r'[6-9]\d{9}', digits):
         return {
             "available": False,
-            "message": "Phone number is already used by a super admin.",
+            "message": "Phone number must be exactly 10 digits and start with 6, 7, 8, or 9"
         }
 
-    existing_company_contact = (
-        db.query(Company)
-        .filter(Company.contact_number == digits)
-        .first()
-    )
-    if existing_company_contact:
+    primary_digits = _normalize_optional_phone_form(primary_phone)
+    if primary_digits and primary_digits == digits:
         return {
             "available": False,
-            "message": "Phone number is already used by a company.",
+            "message": "Alternate phone number cannot be the same as primary phone number.",
         }
 
-    existing_branch_contact = (
-        db.query(CompanyBranch)
-        .filter(CompanyBranch.contact_number == digits)
-        .first()
-    )
-    if existing_branch_contact:
-        return {
-            "available": False,
-            "message": "Phone number is already used by a company branch.",
-        }
-    
+    conflict = _find_phone_conflict(db, digits, exclude_user_id=exclude_user_id)
+    if conflict:
+        return {"available": False, "message": conflict}
+
     return {"available": True, "message": ""}
 
 

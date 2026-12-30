@@ -1,6 +1,6 @@
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional, List
 import io
 import csv
@@ -422,7 +422,7 @@ def export_leave_pdf(
 
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 from app.utils.timezone import now_ist
 from app.db.models.leave import Leave
@@ -550,7 +550,15 @@ def delete_leave(db: Session, leave_id: int, user_id: int, company_id: int | Non
     return True
 
 
-def get_leave_balance(db: Session, user_id: int, company_id: int | None = None):
+def get_leave_balance(
+    db: Session,
+    user_id: int,
+    company_id: int | None = None,
+    year: Optional[int] = None,
+):
+    target_year = year or now_ist().date().year
+    year_start = date(target_year, 1, 1)
+    year_end = date(target_year, 12, 31)
     if company_id is None:
         try:
             company_id = get_user_company_id(db, user_id)
@@ -614,10 +622,14 @@ def get_leave_balance(db: Session, user_id: int, company_id: int | None = None):
             leave_type = raw_type
         start_date = leave.start_date.date() if isinstance(leave.start_date, datetime) else leave.start_date
         end_date = leave.end_date.date() if isinstance(leave.end_date, datetime) else leave.end_date
+        if end_date < year_start or start_date > year_end:
+            continue
+        effective_start = max(start_date, year_start)
+        effective_end = min(end_date, year_end)
         days = int(
             compute_chargeable_days(
-                start_date,
-                end_date,
+                effective_start,
+                effective_end,
                 duration_days=_duration_days_value(leave),
             )
         )
@@ -640,6 +652,80 @@ def get_leave_balance(db: Session, user_id: int, company_id: int | None = None):
 
     # Return as list sorted by leave type for consistency
     return list(balances.values())
+
+
+def get_admin_leave_history(
+    db: Session,
+    company_id: int,
+    branch_id: Optional[int] = None,
+):
+    """
+    Get leave balances for all active non-admin employees
+    in the current company and optional branch.
+    """
+
+    query = db.query(User).filter(
+        User.company_id == int(company_id),
+        User.is_active.is_(True),
+        User.role != RoleEnum.ADMIN,
+    )
+
+    if branch_id is not None:
+        query = query.filter(User.branch_id == int(branch_id))
+
+    employees = query.order_by(User.name.asc()).all()
+
+    result = []
+
+    for employee in employees:
+        balances = get_leave_balance(
+            db,
+            employee.user_id,
+            company_id=company_id,
+        )
+
+        # Calculate approved unpaid leave separately.
+        unpaid_leaves = (
+            db.query(Leave)
+            .filter(
+                Leave.user_id == employee.user_id,
+                Leave.company_id == int(company_id),
+                func.lower(Leave.status) == "approved",
+                func.lower(Leave.leave_type) == "unpaid",
+            )
+            .all()
+        )
+
+        unpaid_used = sum(
+            int(compute_chargeable_days(
+                leave.start_date.date() if isinstance(leave.start_date, datetime) else leave.start_date,
+                leave.end_date.date() if isinstance(leave.end_date, datetime) else leave.end_date,
+                duration_days=_duration_days_value(leave),
+            ))
+            for leave in unpaid_leaves
+        )
+
+        balances.append({
+            "leave_type": "unpaid",
+            "allocated": 0,
+            "used": unpaid_used,
+            "remaining": 0,
+        })
+
+        result.append({
+            "user_id": employee.user_id,
+            "employee_id": employee.employee_id or "",
+            "name": employee.name,
+            "department": employee.department,
+            "role": (
+                employee.role.value
+                if hasattr(employee.role, "value")
+                else str(employee.role)
+            ) if employee.role else None,
+            "balances": balances,
+        })
+
+    return result
 
 
 def list_leave_by_period(
@@ -829,12 +915,27 @@ def list_decided_by_approver(
     return q.all()
 
 
+def _get_company_hr_users(db: Session, company_id: Optional[int], exclude_user_id: Optional[int] = None) -> List[User]:
+    """Return all active HR users for the company."""
+    if company_id is None:
+        return []
+    q = db.query(User).filter(
+        User.company_id == int(company_id),
+        User.role == RoleEnum.HR,
+        User.is_active == True,
+    )
+    if exclude_user_id is not None:
+        q = q.filter(User.user_id != exclude_user_id)
+    return q.all()
+
+
 def _get_leave_notification_recipients(db: Session, requester: User) -> List[User]:
     """
     Get notification recipients based on requester's role and department:
-    - Employee → notify Manager, HR, and TeamLead (same department + shared active project)
-    - TeamLead → notify Manager & HR from same department(s) ONLY
-    - Manager/HR → notify Admin only (assigned to requester's company)
+    - Employee → notify Manager, TeamLead (same department + shared active project), and company HR
+    - TeamLead → notify Manager (same department) and company HR
+    - Manager → notify company HR and company-assigned Admins
+    - HR → notify company-assigned Admins only
     """
     from app.utils.team_lead_scope import team_lead_can_manage_employee
     from app.utils.tenant_scope import assigned_company_admins, user_in_tenant_scope_clauses
@@ -850,84 +951,125 @@ def _get_leave_notification_recipients(db: Session, requester: User) -> List[Use
         include_assigned_admins=False,
     )
 
-    # Employee: notify Manager + HR + TeamLead from same department(s) ONLY
+    company_hrs = _get_company_hr_users(db, company_id, exclude_user_id=requester.user_id)
+
+    # Employee: notify Manager + TeamLead from same department AND company HR
     if requester_role == RoleEnum.EMPLOYEE.value:
-        if not requester_tokens:
-            return []
-
-        roles_to_notify = [RoleEnum.MANAGER, RoleEnum.HR, RoleEnum.TEAM_LEAD]
-        candidates = (
-            db.query(User)
-            .filter(
-                User.department.isnot(None),
-                User.role.in_(roles_to_notify),
-                User.is_active == True,
-                *tenant_clauses,
-            )
-            .all()
-        )
-
         recipients: List[User] = []
-        for user in candidates:
-            if not user.department:
-                continue
-            if user.user_id == requester.user_id:
-                continue
+        seen_ids = set()
 
-            user_tokens = department_tokens_lower(user.department)
-            if not (user_tokens and set(user_tokens).intersection(requester_tokens)):
-                continue
+        # 1. Add company HR users
+        for hr in company_hrs:
+            if hr.user_id not in seen_ids:
+                seen_ids.add(hr.user_id)
+                recipients.append(hr)
 
-            if user.role == RoleEnum.TEAM_LEAD:
-                if company_id is None or not team_lead_can_manage_employee(
-                    db,
-                    user,
-                    requester,
-                    company_id=int(company_id),
-                    branch_id=branch_id,
-                ):
+        # 2. Add Manager and TeamLead from same department
+        if requester_tokens:
+            roles_to_notify = [RoleEnum.MANAGER, RoleEnum.TEAM_LEAD]
+            candidates = (
+                db.query(User)
+                .filter(
+                    User.department.isnot(None),
+                    User.role.in_(roles_to_notify),
+                    User.is_active == True,
+                    *tenant_clauses,
+                )
+                .all()
+            )
+
+            for user in candidates:
+                if not user.department or user.user_id == requester.user_id:
                     continue
 
-            recipients.append(user)
+                user_tokens = department_tokens_lower(user.department)
+                if not (user_tokens and set(user_tokens).intersection(requester_tokens)):
+                    continue
+
+                if user.role == RoleEnum.TEAM_LEAD:
+                    if company_id is None or not team_lead_can_manage_employee(
+                        db,
+                        user,
+                        requester,
+                        company_id=int(company_id),
+                        branch_id=branch_id,
+                    ):
+                        continue
+
+                if user.user_id not in seen_ids:
+                    seen_ids.add(user.user_id)
+                    recipients.append(user)
+
         return recipients
 
-    # TeamLead request: keep existing behavior (notify Manager + HR only)
+    # TeamLead request: notify Manager from same department AND company HR
     if requester_role == RoleEnum.TEAM_LEAD.value:
-        if not requester_tokens:
-            return []
-
-        roles_to_notify = [RoleEnum.MANAGER, RoleEnum.HR]
-        candidates = (
-            db.query(User)
-            .filter(
-                User.department.isnot(None),
-                User.role.in_(roles_to_notify),
-                User.is_active == True,
-                *tenant_clauses,
-            )
-            .all()
-        )
-
         recipients: List[User] = []
-        for user in candidates:
-            if not user.department:
-                continue
-            if user.user_id == requester.user_id:
-                continue
+        seen_ids = set()
 
-            user_tokens = department_tokens_lower(user.department)
-            if user_tokens and set(user_tokens).intersection(requester_tokens):
-                recipients.append(user)
+        # 1. Add company HR users
+        for hr in company_hrs:
+            if hr.user_id not in seen_ids:
+                seen_ids.add(hr.user_id)
+                recipients.append(hr)
+
+        # 2. Add Manager from same department
+        if requester_tokens:
+            candidates = (
+                db.query(User)
+                .filter(
+                    User.department.isnot(None),
+                    User.role == RoleEnum.MANAGER,
+                    User.is_active == True,
+                    *tenant_clauses,
+                )
+                .all()
+            )
+
+            for user in candidates:
+                if not user.department or user.user_id == requester.user_id:
+                    continue
+
+                user_tokens = department_tokens_lower(user.department)
+                if user_tokens and set(user_tokens).intersection(requester_tokens):
+                    if user.user_id not in seen_ids:
+                        seen_ids.add(user.user_id)
+                        recipients.append(user)
+
         return recipients
 
-    # Manager or HR: notify company-assigned admins only
-    elif role_value in (RoleEnum.MANAGER.value, RoleEnum.HR.value):
+    # Manager request: notify company HR and company-assigned Admins
+    elif role_value == RoleEnum.MANAGER.value:
+        recipients: List[User] = []
+        seen_ids = set()
+
+        # 1. Add company HR users
+        for hr in company_hrs:
+            if hr.user_id not in seen_ids:
+                seen_ids.add(hr.user_id)
+                recipients.append(hr)
+
+        # 2. Add company-assigned Admins
+        admins = assigned_company_admins(
+            db,
+            company_id,
+            exclude_user_id=requester.user_id,
+        )
+        for admin in admins:
+            if admin.user_id not in seen_ids:
+                seen_ids.add(admin.user_id)
+                recipients.append(admin)
+
+        return recipients
+
+    # HR request: notify company-assigned admins only
+    elif role_value == RoleEnum.HR.value:
         return assigned_company_admins(
             db,
             company_id,
             exclude_user_id=requester.user_id,
         )
-    
+
     # Admin or other roles: no notifications
     return []
 
@@ -961,6 +1103,7 @@ def create_leave_request_notifications(db: Session, leave: Leave, requester: Use
             title=title,
             message=message,
             is_read=False,
+            created_at=now_ist(),
         )
         db.add(notification)
         notifications.append(notification)
@@ -1049,6 +1192,7 @@ def create_leave_decision_notification(
         title=title,
         message=message,
         is_read=False,
+        created_at=now_ist(),
     )
 
     db.add(notification)
@@ -1090,6 +1234,7 @@ def create_leave_deletion_notification(db: Session, leave: Leave, requester: Use
             title=title,
             message=message,
             is_read=False,
+            created_at=now_ist(),
         )
         db.add(notification)
         notifications.append(notification)

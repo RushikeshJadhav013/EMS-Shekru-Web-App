@@ -3,7 +3,6 @@ import os
 from datetime import datetime
 from typing import Optional
 
-
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Employee Management System"
     # DATABASE_URL: str = "mysql+pymysql://root:root@localhost/empl"
@@ -20,6 +19,13 @@ class Settings(BaseSettings):
     # redis://:password@127.0.0.1:6379/0
     REDIS_URL: str = os.getenv("REDIS_URL", "")
     OTP_REDIS_KEY_PREFIX: str = os.getenv("OTP_REDIS_KEY_PREFIX", "staffly:otp:")
+
+    LIVEKIT_URL: str = ""
+    LIVEKIT_API_KEY: str = ""
+    LIVEKIT_API_SECRET: str = ""
+
+    LIVEKIT_EMPTY_TIMEOUT: int = 300
+    LIVEKIT_DEPARTURE_TIMEOUT: int = 60
 
     @property
     def use_redis_for_otp(self) -> bool:
@@ -80,12 +86,13 @@ class Settings(BaseSettings):
     class Config:
         # Load env file based on ENVIRONMENT variable or ENV_FILE override
         # Production: ENV_FILE=.env.production python main.py
-        env_file = os.getenv("ENV_FILE", ".env.testing")
+        env_file = os.getenv("ENV_FILE", ".env")
         extra = "ignore"  # Ignore extra fields in env files for backward compatibility
  
 def get_ist_now() -> datetime:
-    """Get current datetime in IST (server is set to IST)."""
-    return datetime.now()
+    """Get current datetime in IST (naive)."""
+    from app.utils.timezone import now_ist
+    return now_ist()
 
 def utc_to_ist(utc_dt: datetime) -> datetime:
     """Deprecated: project is IST-only. Returns input unchanged."""

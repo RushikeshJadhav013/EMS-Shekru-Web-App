@@ -1,7 +1,9 @@
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator, constr, ValidationInfo
-from typing import Optional, List, Literal
+from typing import Optional, List, Literal, Union
 from datetime import datetime, date, timedelta, timezone
+from app.utils.timezone import ISTDateTime, today_ist
 import re
+from pydantic import HttpUrl, StrictInt
 
 # Vacancy Schemas
 class VacancyBase(BaseModel):
@@ -17,6 +19,37 @@ class VacancyBase(BaseModel):
     salary_range: Optional[constr(max_length=100, strip_whitespace=True)] = Field(None, description="Salary range")
     status: Optional[Literal['open', 'closed', 'on-hold', 'filled']] = Field("open", description="Vacancy status")
     closing_date: Optional[datetime] = Field(None, description="Application closing date")
+    social_media_links: Optional[constr(max_length=1000)] = Field(
+        None, description="Social media posting links"
+    )
+
+    @field_validator(
+        'title',
+        'department',
+        'description',
+        'requirements',
+        'responsibilities',
+        'nice_to_have_skills',
+        'social_media_links',
+        'location',
+        'experience_required',
+        'salary_range',
+        'employment_type', 
+        mode='before',
+    )
+
+    @classmethod
+    def validate_empty_values(cls, v):
+        if v is None:
+            return v
+
+        if isinstance(v, str):
+            v = v.strip()
+
+            if not v:
+                raise ValueError('Empty or whitespace-only values are not allowed.')
+
+        return v
 
     @field_validator('title')
     @classmethod
@@ -37,9 +70,10 @@ class VacancyBase(BaseModel):
         if info.context and info.context.get("skip_closing_date_validation"):
             return v
         if v is not None:
-            if v.date() < date.today():
+            today = today_ist()
+            if v.date() < today:
                 raise ValueError('Closing date cannot be in the past')
-            if v.date() > date.today() + timedelta(days=365):
+            if v.date() > today + timedelta(days=365):
                 raise ValueError('Closing date cannot be more than 1 year in the future')
         return v
 
@@ -57,7 +91,7 @@ class VacancyUpdate(BaseModel):
     employment_type: Optional[Literal['full-time', 'part-time', 'contract', 'internship', 'temporary']] = None
     experience_required: Optional[constr(max_length=100, strip_whitespace=True)] = None
     salary_range: Optional[constr(max_length=100, strip_whitespace=True)] = None
-    status: Optional[Literal['open', 'closed', 'on-hold', 'filled']] = None
+    status: Optional[Literal['open', 'closed', 'on-hold', 'filled']] = Field(None, description="Vacancy status")
     closing_date: Optional[datetime] = None
     posted_on_linkedin: Optional[bool] = None
     posted_on_naukri: Optional[bool] = None
@@ -65,18 +99,68 @@ class VacancyUpdate(BaseModel):
     posted_on_other: Optional[bool] = None
     social_media_links: Optional[constr(max_length=1000)] = None
 
-class VacancyOut(VacancyBase):
-    vacancy_id: int = Field(..., gt=0)
-    company_id: int = Field(..., gt=0)
-    created_by: Optional[int] = Field(None, gt=0)
-    created_at: datetime
-    updated_at: Optional[datetime] = None
-    posted_on_linkedin: bool
-    posted_on_naukri: bool
-    posted_on_indeed: bool
-    posted_on_other: bool
+    
+    @field_validator('closing_date')
+    @classmethod
+    def validate_closing_date(cls, v: Optional[datetime]) -> Optional[datetime]:
+        if v is not None and v.date() < today_ist():
+            raise ValueError('Closing date cannot be in the past.')
+        return v
+
+    @field_validator(
+        'title',
+        'department',
+        'description',
+        'requirements',
+        'responsibilities',
+        'nice_to_have_skills',
+        'location',
+        'experience_required',
+        'salary_range',
+        'social_media_links',
+        'employment_type',
+        mode='before',
+    )
+    @classmethod
+    def validate_empty_values(cls, v):
+        if v is None:
+            return v
+
+        if isinstance(v, str):
+            v = v.strip()
+            if not v:
+                raise ValueError(
+                    'Empty or whitespace-only values are not allowed.'
+                )
+
+        return v
+
+class VacancyOut(BaseModel):
+    """Read-only response schema for vacancies (skips strict input-only validators on DB rows)."""
+
+    vacancy_id: int
+    company_id: int
+    title: str
+    department: str
+    description: Optional[str] = None
+    requirements: Optional[str] = None
+    responsibilities: Optional[str] = None
+    nice_to_have_skills: Optional[str] = None
+    location: Optional[str] = None
+    employment_type: Optional[str] = None
+    experience_required: Optional[str] = None
+    salary_range: Optional[str] = None
+    status: Optional[str] = "open"
+    closing_date: Optional[ISTDateTime] = None
     social_media_links: Optional[str] = None
-    candidates_count: Optional[int] = Field(0, ge=0)
+    created_by: Optional[int] = None
+    created_at: Optional[ISTDateTime] = None
+    updated_at: Optional[ISTDateTime] = None
+    posted_on_linkedin: bool = False
+    posted_on_naukri: bool = False
+    posted_on_indeed: bool = False
+    posted_on_other: bool = False
+    candidates_count: Optional[int] = 0
 
     model_config = {"from_attributes": True}
 
@@ -90,7 +174,7 @@ class CandidateBase(BaseModel):
     experience_years: Optional[int] = Field(None, ge=0, le=70, description="Years of experience (0-70)")
     current_company: Optional[constr(max_length=255, strip_whitespace=True)] = Field(None, description="Current company")
     current_position: Optional[constr(max_length=255, strip_whitespace=True)] = Field(None, description="Current position")
-    expected_salary: Optional[constr(max_length=100, strip_whitespace=True)] = Field(None, description="Expected salary")
+    expected_salary: Optional[StrictInt] = Field(None,gt=0,description="Expected salary must be a positive integer")
     notice_period: Optional[constr(max_length=100, strip_whitespace=True)] = Field(None, description="Notice period")
     source: Optional[Literal['linkedin', 'naukri', 'indeed', 'referral', 'website', 'other']] = Field(None, description="Application source")
 
@@ -140,8 +224,28 @@ class CandidateBase(BaseModel):
                 raise ValueError('Experience years seems unreasonably high')
         return v
 
+    @field_validator('notice_period')
+    @classmethod
+    def validate_notice_period(cls, v: Optional[str]) -> Optional[str]:
+
+        if v is None:
+             return v
+
+        v = v.strip()
+
+        if not v:
+            raise ValueError("Notice period cannot be empty")
+
+        if re.match(r'^-\s*\d+', v):
+            raise ValueError("Notice period cannot be negative")
+
+        return v
+
 class CandidateCreate(CandidateBase):
-    resume_url: Optional[str] = Field(None, description="Resume file URL")
+    resume_url: Optional[HttpUrl] = Field(
+        None,
+        description="Valid resume file URL"
+    )
 
 class CandidateUpdate(BaseModel):
     name: Optional[constr(min_length=2, max_length=255, strip_whitespace=True)] = None
@@ -151,10 +255,25 @@ class CandidateUpdate(BaseModel):
     experience_years: Optional[int] = Field(None, ge=0, le=70)
     current_company: Optional[constr(max_length=255, strip_whitespace=True)] = None
     current_position: Optional[constr(max_length=255, strip_whitespace=True)] = None
-    expected_salary: Optional[constr(max_length=100, strip_whitespace=True)] = None
-    notice_period: Optional[constr(max_length=100, strip_whitespace=True)] = None
+    expected_salary: Optional[StrictInt] = Field(None,gt=0,description="Expected salary must be a positive integer")
+    notice_period: Optional[constr(max_length=100, strip_whitespace=True)] = Field(None,description="Notice period")
     status: Optional[Literal['applied', 'screening', 'interview', 'offered', 'rejected', 'hired', 'withdrawn']] = None
     source: Optional[Literal['linkedin', 'naukri', 'indeed', 'referral', 'website', 'other']] = None
+    resume_url: Optional[HttpUrl] = Field(
+    None,
+    description="Valid resume file URL"
+)
+
+    @field_validator('resume_url')
+    @classmethod
+    def validate_resume_url(cls, v):
+        if v is None:
+            return v
+
+        if not v.path.lower().endswith('.pdf'):
+            raise ValueError('Only PDF resume URLs are allowed.')
+
+        return v
 
     @field_validator('phone')
     @classmethod
@@ -172,14 +291,57 @@ class CandidateUpdate(BaseModel):
             raise ValueError('Phone number must start with 6, 7, 8, or 9')
 
         return digits
+    
+    @field_validator(
+        'cover_letter',
+        'current_company',
+        'current_position',
+        'notice_period',
+        mode='before'
+    )
+    @classmethod
+    def validate_empty_strings(cls, v):
+        if v is None:
+            return v
 
-class CandidateOutNoInterview(CandidateBase):
-    candidate_id: int = Field(..., gt=0)
-    company_id: int = Field(..., gt=0)
+        if isinstance(v, str):
+            v = v.strip()
+
+            if not v:
+                raise ValueError(
+                    'Empty or whitespace-only values are not allowed.'
+                )
+
+        return v
+
+    @field_validator('notice_period')
+    @classmethod
+    def validate_notice_period(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and re.match(r'^-\s*\d+', v):
+            raise ValueError('Notice period cannot be negative')
+
+        return v
+
+class CandidateOutNoInterview(BaseModel):
+    """Read-only response schema for candidates (skips strict input-only validators on DB rows)."""
+
+    candidate_id: int
+    company_id: int
+    vacancy_id: int
+    name: str
+    email: str
+    phone: Optional[str] = None
+    cover_letter: Optional[str] = None
+    experience_years: Optional[int] = None
+    current_company: Optional[str] = None
+    current_position: Optional[str] = None
+    expected_salary: Optional[Union[str, int]] = None
+    notice_period: Optional[str] = None
+    source: Optional[str] = None
     resume_url: Optional[str] = None
-    status: Literal['applied', 'screening', 'interview', 'offered', 'rejected', 'hired', 'withdrawn']
-    applied_at: datetime
-    updated_at: Optional[datetime] = None
+    status: str
+    applied_at: Optional[ISTDateTime] = None
+    updated_at: Optional[ISTDateTime] = None
     vacancy_title: Optional[str] = None
     vacancy_department: Optional[str] = None
 
@@ -188,7 +350,7 @@ class CandidateOutNoInterview(CandidateBase):
 
 class CandidateOut(CandidateOutNoInterview):
     """Extended candidate response that includes interview_date when needed (e.g., shortlist APIs)."""
-    interview_date: Optional[datetime] = None  # Denormalized: next upcoming interview date from interviews table
+    interview_date: Optional[ISTDateTime] = None  # Denormalized: next upcoming interview date from interviews table
 
 class CandidateShortlist(BaseModel):
     interview_date: datetime = Field(..., description="Scheduled interview date and time in IST (Asia/Kolkata, UTC+05:30). Accepts timezone-aware (converted to IST) or naive datetime (assumed IST)")
@@ -302,17 +464,63 @@ class CandidateStatusUpdate(BaseModel):
             )
         return self
 
+
+class HiringNotificationOut(BaseModel):
+    notification_id: int
+    user_id: int
+    vacancy_id: Optional[int] = None
+    candidate_id: Optional[int] = None
+    notification_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: ISTDateTime
+
+    model_config = {"from_attributes": True}
+
 # Social Media Posting Schema
 class SocialMediaPost(BaseModel):
     platforms: List[Literal['linkedin', 'naukri', 'indeed', 'other']] = Field(..., min_length=1, description="Platforms to post on")
-    links: Optional[dict] = Field(None, description="Platform-specific links")
-
+    links: Optional[dict[str, HttpUrl]] = Field(None,description="Platform-specific valid URLs for each platform")
+    
     @field_validator('platforms')
     @classmethod
     def validate_platforms(cls, v: List[str]) -> List[str]:
-        """Validate platforms list"""
+        """Validate platforms and reject duplicate values."""
+
         if not v:
             raise ValueError('At least one platform must be selected')
-        # Remove duplicates
-        return list(set(v))
+
+        if len(v) != len(set(v)):
+            raise ValueError('Duplicate platforms are not allowed.')
+
+        return v
+
+    @model_validator(mode='after')
+    def validate_platform_links(self):
+        """Ensure links match the selected platforms."""
+
+        if self.links:
+            invalid_keys = set(self.links.keys()) - set(self.platforms)
+
+            if invalid_keys:
+                raise ValueError(
+                    f"Links provided for unselected platforms: {', '.join(invalid_keys)}"
+                )
+
+        return self
+
+
+class HiringNotificationOut(BaseModel):
+    notification_id: int
+    user_id: int
+    vacancy_id: Optional[int] = None
+    candidate_id: Optional[int] = None
+    notification_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: ISTDateTime
+
+    model_config = {"from_attributes": True}
 

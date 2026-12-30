@@ -26,6 +26,7 @@ from app.crud.leave_crud import (
     list_leave_notifications,
     mark_leave_notification_as_read,
     get_leave_balance,
+    get_admin_leave_history,
 )
 from app.crud.leave_config_crud import (
     get_active_leave_config,
@@ -42,6 +43,7 @@ from app.schemas.leave_schema import (
     LeaveNotificationOut,
     LeaveUpdate,
     LeaveBalanceResponse,
+    AdminLeaveHistoryResponse,
 )
 from app.schemas.leave_config_schema import (
     LeaveAllocationConfigCreate,
@@ -134,8 +136,27 @@ def _enforce_leave_business_rules(
             ),
         )
 
+    # Check for overlapping WFH request
+    from app.db.models.wfh_request import WFHRequest, WFHStatus
+    overlapping_wfh = db.query(WFHRequest).filter(
+        WFHRequest.user_id == user.user_id,
+        WFHRequest.status.in_([WFHStatus.PENDING.value, WFHStatus.APPROVED.value]),
+        WFHRequest.start_date <= end_dt,
+        WFHRequest.end_date >= start_dt,
+    ).first()
+    if overlapping_wfh:
+        raise HTTPException(
+            status_code=400,
+            detail="You already have a pending or approved WFH request that conflicts with these dates.",
+        )
+
     if not is_unpaid_leave(leave_type):
-        balances = get_leave_balance(db, user.user_id, company_id=company_id)
+        balances = get_leave_balance(
+            db,
+            user.user_id,
+            company_id=company_id,
+            year=start_dt.year,
+        )
         eligible_types = {b["leave_type"] for b in balances}
         if leave_type in eligible_types:
             balance_entry = next(
@@ -427,11 +448,17 @@ def view_my_leave(
 
 @router.get("/balance", response_model=LeaveBalanceResponse)
 def leave_balance(
+    year: Optional[int] = Query(None, ge=2000, le=2100, description="Calendar year (default: current IST year)"),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
     scope: dict = Depends(get_tenant_scope),
 ):
-    balances = get_leave_balance(db, user.user_id, company_id=int(scope["company_id"]))
+    balances = get_leave_balance(
+        db,
+        user.user_id,
+        company_id=int(scope["company_id"]),
+        year=year,
+    )
     return {"balances": balances}
 
 
@@ -527,6 +554,22 @@ def update_leave_request(
     update_leave_request_notifications(db, updated_leave, user)
     return updated_leave
 
+@router.get("/admin/history", response_model=AdminLeaveHistoryResponse)
+def admin_leave_history(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_roles(RoleEnum.ADMIN, RoleEnum.HR)
+    ),
+    scope: dict = Depends(get_tenant_scope),
+):
+   
+    employees = get_admin_leave_history(
+        db,
+        company_id=int(scope["company_id"]),
+        branch_id=scope.get("branch_id"),
+    )
+
+    return {"employees": employees}
 
 @router.delete("/{leave_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_leave_request(

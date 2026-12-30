@@ -2,9 +2,10 @@
 Work From Home (WFH) Request Schemas
 Pydantic models for request validation and response serialization.
 """
-from pydantic import BaseModel, Field, field_validator, model_validator, constr
+from pydantic import BaseModel, Field, field_validator, model_validator, constr, computed_field
 from datetime import date, datetime, timedelta
 from typing import Optional, Literal
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class WFHRequestCreate(BaseModel):
@@ -23,7 +24,7 @@ class WFHRequestCreate(BaseModel):
         if v < date(2000, 1, 1):
             raise ValueError('Start date cannot be before year 2000')
         # Disallow any past dates; must be today or future at schema level
-        if v < date.today():
+        if v < today_ist():
             raise ValueError('Start date cannot be in the past')
         return v
 
@@ -65,10 +66,10 @@ class WFHRequestOut(BaseModel):
     reason: str = Field(..., description="Reason for WFH request")
     status: str = Field(default="Pending", description="Request status")
     approved_by: Optional[int] = Field(None, description="Approver user ID")
-    approved_at: Optional[datetime] = Field(None, description="Approval timestamp")
+    approved_at: Optional[ISTDateTime] = Field(None, description="Approval timestamp")
     rejection_reason: Optional[str] = Field(None, description="Rejection reason")
-    created_at: datetime = Field(..., description="Request submission timestamp")
-    updated_at: Optional[datetime] = Field(None, description="Last update timestamp")
+    created_at: ISTDateTime = Field(..., description="Request submission timestamp")
+    updated_at: Optional[ISTDateTime] = Field(None, description="Last update timestamp")
 
     model_config = {"from_attributes": True}
 
@@ -120,20 +121,25 @@ class WFHRequestUpdate(BaseModel):
         None, description="Updated reason"
     )
 
-    @field_validator('end_date')
-    @classmethod
-    def validate_end_date(cls, v: Optional[date], info) -> Optional[date]:
-        """Validate end date if provided"""
-        if v is not None and 'start_date' in info.data and info.data['start_date'] is not None:
-            if v < info.data['start_date']:
+    @model_validator(mode='after')
+    def validate_update_payload(self):
+        """Validate update date order if provided."""
+        if self.start_date is not None and self.end_date is not None:
+            if self.end_date < self.start_date:
                 raise ValueError('End date cannot be before start date')
-        return v
+            duration = (self.end_date - self.start_date).days + 1
+            if duration > 30:
+                raise ValueError('WFH duration cannot exceed 30 days per request')
+        return self
 
 
 class WFHRequestListResponse(BaseModel):
     """Schema for paginated list of WFH requests"""
     total: int = Field(..., description="Total number of requests")
     pending_count: int = Field(default=0, description="Number of pending requests")
+    page: Optional[int] = Field(default=None, description="Current page number")
+    page_size: Optional[int] = Field(default=None, description="Number of items per page")
+    total_pages: Optional[int] = Field(default=None, description="Total number of pages")
     requests: list[WFHRequestWithUserOut] = Field(..., description="List of WFH requests")
 
 
@@ -146,7 +152,19 @@ class WFHNotificationOut(BaseModel):
     title: str = Field(..., min_length=1, max_length=255, description="Notification title")
     message: str = Field(..., min_length=1, max_length=1000, description="Notification message")
     is_read: bool = Field(..., description="Read status")
-    created_at: datetime = Field(..., description="Creation timestamp")
+    created_at: ISTDateTime = Field(..., description="Creation timestamp")
 
     model_config = {"from_attributes": True}
+
+    @computed_field
+    @property
+    def time_12h(self) -> str:
+        """12-hour clock format with AM/PM (e.g. '03:30 PM')"""
+        return self.created_at.strftime("%I:%M %p") if self.created_at else ""
+
+    @computed_field
+    @property
+    def formatted_created_at(self) -> str:
+        """Formatted date and 12-hour time (e.g. '04 Nov 2026, 03:30 PM')"""
+        return self.created_at.strftime("%d %b %Y, %I:%M %p") if self.created_at else ""
 

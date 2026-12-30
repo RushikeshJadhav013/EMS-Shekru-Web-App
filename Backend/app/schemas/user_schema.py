@@ -3,10 +3,42 @@ from typing import Optional, Literal, List
 from datetime import datetime
 import re
 from app.enums import RoleEnum, GenderEnum
-import re
+from app.utils.timezone import ISTDateTime
 
 
 EMPLOYMENT_DATE_ORDER_MESSAGE = "Resignation date cannot be before joining date"
+ADDRESS_LETTERS_REQUIRED_MESSAGE = (
+    "Address cannot contain only numbers. Please enter a valid street, area, or city."
+)
+
+_ADDRESS_EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001F5FF"
+    "\U0001F600-\U0001F64F"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF"
+    "\U0001F700-\U0001F77F"
+    "\U0001F780-\U0001F7FF"
+    "\U0001F900-\U0001F9FF"
+    "\U0001FA70-\U0001FAFF"
+    "\u2600-\u26FF\u2700-\u27BF"
+    "]",
+    flags=re.UNICODE,
+)
+
+
+def validate_address_text(value: Optional[str]) -> Optional[str]:
+    """Ensure address has no emojis and is not numbers/punctuation only."""
+    if value is None:
+        return None
+    addr = value.strip()
+    if not addr:
+        return addr
+    if _ADDRESS_EMOJI_PATTERN.search(addr):
+        raise ValueError("Address must not contain emojis")
+    if not any(ch.isalpha() for ch in addr):
+        raise ValueError(ADDRESS_LETTERS_REQUIRED_MESSAGE)
+    return addr
 
 
 def validate_employment_dates(
@@ -46,12 +78,27 @@ def user_validation_error_message(errors: list[dict]) -> str:
             unique.append(msg)
     return "; ".join(unique)
 
+
+def _normalize_phone_digits(v: Optional[str], *, allow_strip_non_digits: bool = True) -> Optional[str]:
+    """Normalize and validate an optional 10-digit Indian phone number."""
+    if v is None:
+        return None
+    raw = str(v).strip()
+    if not raw:
+        return None
+    digits = re.sub(r'[^0-9]', '', raw) if allow_strip_non_digits else raw
+    if not re.fullmatch(r'[6-9]\d{9}', digits):
+        raise ValueError('Phone number must be exactly 10 digits and start with 6, 7, 8, or 9')
+    return digits
+
+
 class UserBase(BaseModel):
     name: constr(min_length=2, max_length=255, strip_whitespace=True) = Field(..., description="Full name (2-255 characters)")
     email: EmailStr = Field(..., description="Valid email address")
     department: Optional[constr(min_length=2, max_length=255, strip_whitespace=True)] = Field(None, description="Department name")
     designation: Optional[constr(min_length=2, max_length=255, strip_whitespace=True)] = Field(None, description="Job designation")
     phone: Optional[constr(min_length=10, max_length=20, strip_whitespace=True)] = Field(None, description="Phone number with country code")
+    alternate_phone: Optional[str] = Field(None, description="Alternate phone number (10 digits)")
     address: Optional[constr(max_length=500, strip_whitespace=True)] = Field(None, description="Full address")
     role: Optional[RoleEnum] = Field(RoleEnum.EMPLOYEE, description="User role")
     # Make gender mandatory in all user-related contexts
@@ -78,8 +125,8 @@ class UserBase(BaseModel):
             raise ValueError(f'Invalid gender value: {v}. Must be one of: male, female, other')
         return v
     
-    resignation_date: Optional[datetime] = Field(None, description="Resignation date if applicable")
-    joining_date: Optional[datetime] = Field(None, description="Date of joining (IST)")
+    resignation_date: Optional[ISTDateTime] = Field(None, description="Resignation date if applicable")
+    joining_date: Optional[ISTDateTime] = Field(None, description="Date of joining (IST)")
     pan_card: Optional[constr(min_length=10, max_length=10, strip_whitespace=True)] = Field(None, description="PAN card number (10 characters)")
     aadhar_card: Optional[constr(min_length=14, max_length=14, strip_whitespace=True)] = Field(None, description="Aadhar card number (format: 1234-5678-9012)")
     shift_type: Optional[Literal['general', 'morning', 'afternoon', 'day', 'night', 'rotational', 'rotating']] = Field(None, description="Shift type")
@@ -100,40 +147,13 @@ class UserBase(BaseModel):
     @classmethod
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
         """Validate phone number format"""
-        if v is None:
-            return v
-        # Remove all non-digit characters for validation
-        digits = re.sub(r'[^0-9]', '', v)
-        # Require exactly 10 digits and starting with 6-9
-        if not re.fullmatch(r'[6-9]\d{9}', digits):
-            raise ValueError('Phone number must be exactly 10 digits and start with 6, 7, 8, or 9')
-        return digits
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
 
-    @field_validator('address')
+    @field_validator('alternate_phone', mode='before')
     @classmethod
-    def validate_address(cls, v: Optional[str]) -> Optional[str]:
-        """Validate address does not contain emojis"""
-        if v is None:
-            return v
-        addr = v.strip()
-        # Emoji detection: common emoji Unicode ranges
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+    def validate_alternate_phone(cls, v: Optional[str]) -> Optional[str]:
+        """Validate alternate phone number format"""
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
 
     @field_validator('pan_card')
     @classmethod
@@ -168,30 +188,6 @@ class UserBase(BaseModel):
             raise ValueError('Invalid Aadhar card format. Expected format: 1234-5678-9012')
         return v
 
-    @validator("address", pre=True, always=False)
-    def validate_admin_address(cls, v: Optional[str]) -> Optional[str]:
-        """Admin address validator: disallow emojis and normalize"""
-        if v is None:
-            return v
-        addr = v.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
-
     @field_validator('email')
     @classmethod
     def validate_email(cls, v: str) -> str:
@@ -207,16 +203,16 @@ class UserBase(BaseModel):
     @field_validator('resignation_date')
     @classmethod
     def validate_resignation_date(cls, v: Optional[datetime]) -> Optional[datetime]:
-        """Validate resignation date is not in the future beyond reasonable limits"""
-        if v is None:
-            return v
-        if v < datetime(1900, 1, 1):
+        """Validate resignation date is not before 1900."""
+        if v is not None and v.replace(tzinfo=None) < datetime(1900, 1, 1):
             raise ValueError('Resignation date cannot be before 1900')
         return v
 
     @model_validator(mode='after')
     def validate_joining_resignation_order(self) -> 'UserBase':
         validate_employment_dates(self.joining_date, self.resignation_date)
+        if self.phone and self.alternate_phone and self.phone == self.alternate_phone:
+            raise ValueError("Alternate phone number cannot be the same as primary phone number")
         return self
     
     @field_validator('shift_type', mode='before')
@@ -236,16 +232,26 @@ class UserCreate(UserBase):
     company_id: Optional[int] = Field(None, description="Company ID (set by server)")
     branch_id: Optional[int] = Field(None, description="Branch ID (set by server, optional)")
 
+    @field_validator('address')
+    @classmethod
+    def validate_address(cls, v: Optional[str]) -> Optional[str]:
+        """Validate address has no emojis and contains letters (not numbers only)."""
+        return validate_address_text(v)
+
     @field_validator('employee_id')
     @classmethod
     def validate_employee_id(cls, v: str) -> str:
-        """Validate employee ID format"""
+        """Validate employee ID format: alphanumeric, no special characters, must not be only string."""
         if not v or not v.strip():
             raise ValueError('Employee ID cannot be empty')
         v = v.strip()
         # Remove spaces from employee ID
         if ' ' in v:
             raise ValueError('Employee ID cannot contain spaces')
+        if not re.fullmatch(r'^[a-zA-Z0-9]+$', v):
+            raise ValueError('Employee ID must contain only alphanumeric characters without special characters')
+        if not re.search(r'\d', v):
+            raise ValueError('Employee ID cannot contain only letters. It must contain at least one number')
         return v
 
 # class UserOut(UserBase):
@@ -311,14 +317,54 @@ class UserCreate(UserBase):
 #             return normalized
 #         return v
 
-class UserOut(UserBase):
+class UserOut(BaseModel):
+    """Permissive response schema so legacy DB rows never crash directory serialization with HTTP 500."""
     user_id: int
     employee_id: str
+    name: str
+    email: str
+    department: Optional[str] = None
+    designation: Optional[str] = None
+    phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
+    address: Optional[str] = None
+    role: Optional[RoleEnum] = RoleEnum.EMPLOYEE
+    gender: Optional[str] = None
+    resignation_date: Optional[ISTDateTime] = None
+    joining_date: Optional[ISTDateTime] = None
+    pan_card: Optional[str] = None
+    aadhar_card: Optional[str] = None
+    shift_type: Optional[str] = None
+    employee_type: Optional[str] = None
+    manager_id: Optional[int] = None
     is_active: bool
     profile_photo: Optional[str] = None
-    created_at: datetime
+    created_at: Optional[ISTDateTime] = None
     company_id: Optional[int] = None
     branch_id: Optional[int] = None
+
+    @field_validator('gender', mode='before')
+    @classmethod
+    def safe_normalize_gender(cls, v):
+        if v is None:
+            return None
+        if isinstance(v, str):
+            normalized = v.strip().lower()
+            if normalized in ['male', 'm']:
+                return 'male'
+            if normalized in ['female', 'f']:
+                return 'female'
+            if normalized in ['other', 'o']:
+                return 'other'
+            return normalized or None
+        return str(v).strip().lower() or None
+
+    @field_validator('shift_type', mode='before')
+    @classmethod
+    def safe_normalize_shift_type(cls, v):
+        if v is None:
+            return None
+        return str(v).strip().lower() or None
 
     model_config = {"from_attributes": True}
 
@@ -342,6 +388,7 @@ class AdminCreate(BaseModel):
     department: Optional[str] = None
     designation: Optional[str] = None
     phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
     address: Optional[str] = None
     # Make gender mandatory for admin users as well
     gender: str
@@ -408,37 +455,24 @@ class AdminCreate(BaseModel):
 
     @validator("address", pre=True, always=False)
     def validate_address_admincreate(cls, v: Optional[str]) -> Optional[str]:
-        """Disallow emojis in admin-created addresses"""
-        if v is None:
-            return v
-        addr = v.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+        """Disallow emojis and numbers-only addresses in AdminCreate."""
+        return validate_address_text(v)
     
     @validator("phone")
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
-        """Require 10 digits starting with 5/6/7/8/9; allow missing."""
-        if v is None:
-            return None
-        digits_only = v.strip()
-        if not re.fullmatch(r"[6-9]\d{9}", digits_only):
-            raise ValueError("Phone number must be 10 digits starting with 6, 7, 8, or 9")
-        return digits_only
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=False)
+
+    @validator("alternate_phone")
+    def validate_alternate_phone(cls, v: Optional[str]) -> Optional[str]:
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
+
+    @model_validator(mode='after')
+    def validate_distinct_phones(self):
+        if self.phone and self.alternate_phone and self.phone == self.alternate_phone:
+            raise ValueError("Alternate phone number cannot be the same as primary phone number")
+        return self
     
     @validator("pan_card")
     def validate_pan_card(cls, v: Optional[str]) -> Optional[str]:
@@ -510,13 +544,19 @@ class AdminUpdate(BaseModel):
     
     @validator("phone")
     def validate_phone(cls, v: Optional[str]) -> Optional[str]:
-        """Require 10 digits starting with 5/6/7/8/9; allow missing."""
-        if v is None:
-            return None
-        digits_only = v.strip()
-        if not re.fullmatch(r"[6-9]\d{9}", digits_only):
-            raise ValueError("Phone number must be 10 digits starting with 6, 7, 8, or 9")
-        return digits_only
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=False)
+
+    @validator("alternate_phone")
+    def validate_alternate_phone(cls, v: Optional[str]) -> Optional[str]:
+        """Require 10 digits starting with 6/7/8/9; allow missing."""
+        return _normalize_phone_digits(v, allow_strip_non_digits=True)
+
+    @model_validator(mode='after')
+    def validate_distinct_phones(self):
+        if self.phone and self.alternate_phone and self.phone == self.alternate_phone:
+            raise ValueError("Alternate phone number cannot be the same as primary phone number")
+        return self
     
     @validator("pan_card")
     def validate_pan_card(cls, v: Optional[str]) -> Optional[str]:
@@ -533,33 +573,15 @@ class AdminUpdate(BaseModel):
 
     @validator("address", pre=True, always=False)
     def validate_address_adminupdate(cls, v: Optional[str]) -> Optional[str]:
-        """Disallow emojis in admin-updated addresses"""
-        if v is None:
-            return v
-        addr = v.strip()
-        emoji_pattern = re.compile(
-            "[" 
-            "\U0001F300-\U0001F5FF"
-            "\U0001F600-\U0001F64F"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U0001F700-\U0001F77F"
-            "\U0001F780-\U0001F7FF"
-            "\U0001F900-\U0001F9FF"
-            "\U0001FA70-\U0001FAFF"
-            "\u2600-\u26FF\u2700-\u27BF"
-            "]",
-            flags=re.UNICODE,
-        )
-        if emoji_pattern.search(addr):
-            raise ValueError("Address must not contain emojis")
-        return addr
+        """Disallow emojis and numbers-only addresses in AdminUpdate."""
+        return validate_address_text(v)
     
     email: Optional[EmailStr] = None
     employee_id: Optional[str] = None
     department: Optional[str] = None
     designation: Optional[str] = None
     phone: Optional[str] = None
+    alternate_phone: Optional[str] = None
     address: Optional[str] = None
     # For updates, gender is optional.
     gender: Optional[str] = None
@@ -596,3 +618,39 @@ class AdminUpdate(BaseModel):
         if not re.match(r'^\d{4}-\d{4}-\d{4}$', v):
             raise ValueError('Invalid Aadhar card format. Expected format: 1234-5678-9012')
         return v
+
+
+class EmployeeEmailRequest(BaseModel):
+    recipient_ids: List[int] = Field(
+        ...,
+        min_length=1,
+        description="List of employee user IDs"
+    )
+    subject: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="Email subject"
+    )
+    message: str = Field(
+        ...,
+        min_length=1,
+        description="Email message"
+    )
+
+    @field_validator("recipient_ids")
+    @classmethod
+    def validate_recipient_ids(cls, value):
+        if any(user_id <= 0 for user_id in value):
+            raise ValueError("Recipient IDs must be positive integers")
+
+        # Remove duplicate IDs while preserving order
+        return list(dict.fromkeys(value))
+
+    @field_validator("subject", "message")
+    @classmethod
+    def validate_text_fields(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("This field cannot be empty")
+        return value

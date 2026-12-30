@@ -1,9 +1,29 @@
 import json
+import csv
+
 from datetime import datetime, date, timedelta
+from app.utils.timezone import today_ist, ist_start_of_day, to_ist_iso
+from io import BytesIO, StringIO
+from typing import Optional, Literal
+from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import or_
-from sqlalchemy.orm import Session, aliased
+from fastapi.responses import StreamingResponse
+
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session, aliased, joinedload
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.platypus import (
+    SimpleDocTemplate,
+    Table,
+    TableStyle,
+    Paragraph,
+    Spacer,
+)
 
 from app.db.database import get_db
 from app.crud.task_crud import (
@@ -414,6 +434,106 @@ def _serialize_task_notification(notification: TaskNotificationOut | Task):
         created_at=notification.created_at,
     )
 
+
+def _get_admin_export_tasks(
+    db: Session,
+    scope: dict,
+    *,
+    status_filter: str | None = None,
+    priority: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    assigned_to: int | None = None,
+    assigned_by: int | None = None,
+    assignee_role: RoleEnum | None = None,
+    project_id: int | None = None,
+    search: str | None = None,
+):
+    TaskAssigner = aliased(User)
+    TaskAssignee = aliased(User)
+
+    q = db.query(Task).filter(
+        Task.company_id == int(scope["company_id"])
+    )
+
+    q = (
+        q.outerjoin(TaskAssigner, Task.assigned_by == TaskAssigner.user_id)
+        .outerjoin(TaskAssignee, Task.assigned_to == TaskAssignee.user_id)
+    )
+
+    branch_id = scope.get("branch_id")
+
+    if branch_id is not None:
+        q = q.filter(
+            TaskAssigner.branch_id == int(branch_id),
+            TaskAssignee.branch_id == int(branch_id),
+        )
+
+    q = q.options(
+        joinedload(Task.assigned_by_user),
+        joinedload(Task.assigned_to_user),
+        joinedload(Task.project),
+    )
+
+    if status_filter:
+        if status_filter == "Overdue":
+            today_start_ist = ist_start_of_day(today_ist())
+            q = q.filter(
+                or_(
+                    Task.status == "Overdue",
+                    and_(
+                        Task.status.notin_(["Completed", "Cancelled"]),
+                        Task.due_date.isnot(None),
+                        Task.due_date < today_start_ist,
+                    ),
+                )
+            )
+        else:
+            q = q.filter(Task.status == status_filter)
+
+    if priority:
+        q = q.filter(Task.priority == priority)
+
+    # Date range filter based on Task Start Date
+    if start_date:
+        q = q.filter(
+            Task.start_date >= datetime.combine(
+                start_date, datetime.min.time()
+            )
+        )
+
+    if end_date:
+        q = q.filter(
+            Task.start_date < datetime.combine(
+                end_date + timedelta(days=1),
+                datetime.min.time()
+            )
+        )
+
+    if assigned_to is not None:
+        q = q.filter(Task.assigned_to == assigned_to)
+
+    if assigned_by is not None:
+        q = q.filter(Task.assigned_by == assigned_by)
+
+    if assignee_role is not None:
+        q = q.filter(TaskAssignee.role == assignee_role)
+
+    if project_id is not None:
+        q = q.filter(Task.project_id == project_id)
+
+    if search:
+        search_value = f"%{search.strip()}%"
+        q = q.filter(
+            or_(
+                Task.title.ilike(search_value),
+                Task.description.ilike(search_value),
+                TaskAssigner.name.ilike(search_value),
+                TaskAssignee.name.ilike(search_value),
+            )
+        )
+
+    return q.order_by(Task.created_at.desc()).all()
 
 @router.post("/", response_model=TaskOut)
 def assign_task(
@@ -1374,7 +1494,7 @@ def get_deadline_warnings(
     if current_user.user_id != user_id and current_user.role not in [RoleEnum.ADMIN, RoleEnum.HR, RoleEnum.MANAGER]:
         raise HTTPException(status_code=403, detail="Not authorized to view this user's tasks")
     
-    today = date.today()
+    today = today_ist()
     three_days_from_now = today + timedelta(days=3)
     
     if _get_user_in_scope(db, int(user_id), scope) is None:
@@ -1413,7 +1533,7 @@ def get_deadline_warnings(
             warnings.append({
                 "task_id": task.task_id,
                 "title": task.title,
-                "due_date": task.due_date.isoformat(),
+                "due_date": to_ist_iso(task.due_date),
                 "status": task.status,
                 "priority": task.priority,
                 "warning_type": warning_type,
@@ -1422,3 +1542,494 @@ def get_deadline_warnings(
             })
     
     return {"warnings": warnings}
+
+
+
+
+@router.get("/export")
+def export_tasks(
+    status_filter: Optional[str] = None,
+    priority: Optional[str] = None,
+    assigned_to: Optional[int] = None,
+    assigned_by: Optional[int] = None,
+    assignee_role: Optional[RoleEnum] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    project_id: Optional[int] = None,
+    search: Optional[str] = None,
+    format: Literal["pdf", "csv"] = "pdf",
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+):
+    if user.role != RoleEnum.ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Admin can export all tasks",
+        )
+
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(
+            status_code=400,
+            detail="start_date cannot be after end_date",
+        )
+
+    tasks = _get_admin_export_tasks(
+        db,
+        scope,
+        status_filter=status_filter,
+        priority=priority,
+        start_date=start_date,
+        end_date=end_date,
+        assigned_to=assigned_to,
+        assigned_by=assigned_by,
+        assignee_role=assignee_role,
+        project_id=project_id,
+        search=search,
+    )
+
+    def format_datetime(value):
+        return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""
+
+    def format_date(value):
+        if isinstance(value, (datetime, date)):
+            return value.strftime("%Y-%m-%d")
+        return ""
+
+    def get_status(value):
+        return value.value if hasattr(value, "value") else str(value or "")
+
+    headers = [
+        "Task ID",
+        "Task Name",
+        "Description",
+        "Status",
+        "Priority",
+        "Assigned By",
+        "Assigned To",
+        "Created At",
+        "Start Date",
+        "Due Date",
+        "Project ID",
+    ]
+
+    # ---------------- CSV EXPORT ----------------
+    if format == "csv":
+        output = StringIO()
+        writer = csv.writer(output)
+        writer.writerow(headers)
+
+        for task in tasks:
+            writer.writerow([
+                task.task_id,
+                task.title or "",
+                task.description or "",
+                get_status(task.status),
+                task.priority or "",
+                task.assigned_by_user.name if task.assigned_by_user else "",
+                task.assigned_to_user.name if task.assigned_to_user else "",
+                format_datetime(task.created_at),
+                format_date(task.start_date),
+                format_date(task.due_date),
+                task.project_id or "",
+            ])
+
+        output.seek(0)
+
+        return StreamingResponse(
+            iter([output.getvalue()]),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": 'attachment; filename="EMS_Tasks_Report.csv"'
+            },
+        )
+
+    # ---------------- PDF EXPORT ----------------
+
+    buffer = BytesIO()
+
+    page_size =landscape(A4)
+    page_width, page_height = page_size
+
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=page_size,
+        leftMargin=25,
+        rightMargin=25,
+        topMargin=25,
+        bottomMargin=60,
+    )
+
+    styles = getSampleStyleSheet()
+    elements = []
+
+    # ---------------- STYLES ----------------
+
+    title_style = ParagraphStyle(
+        "ReportTitle",
+        parent=styles["Title"],
+        fontName="Helvetica-Bold",
+        fontSize=16,
+        leading=19,
+        alignment=TA_CENTER,
+        textColor=colors.black,
+        spaceAfter=12,
+    )
+
+    meta_style = ParagraphStyle(
+        "ReportMeta",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8,
+        leading=11,
+        textColor=colors.black,
+    )
+
+    header_style = ParagraphStyle(
+        "TableHeader",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=6.5,
+        leading=8,
+        alignment=TA_CENTER,
+        textColor=colors.black,
+        wordWrap="CJK",
+        splitLongWords=1,
+    )
+
+    cell_style = ParagraphStyle(
+        "TableCell",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=6.5,
+        leading=8,
+        alignment=0,
+        textColor=colors.black,
+        wordWrap="CJK",
+        splitLongWords=1,
+    )
+
+    # ---------------- REPORT TITLE ----------------
+
+    elements.append(
+        Paragraph("Task Management Report", title_style)
+    )
+
+    # ---------------- REPORT PERIOD ----------------
+
+    if start_date and end_date:
+        period = f"{start_date} to {end_date}"
+    elif start_date:
+        period = f"From {start_date}"
+    elif end_date:
+        period = f"Until {end_date}"
+    else:
+        period = "All Time"
+
+    # ---------------- TABLE COLUMN WIDTHS ----------------
+
+    col_widths = [
+       38, 75, 117, 54, 48, 83, 83, 102, 69, 69, 38
+    ]
+
+    table_width = sum(col_widths)
+
+    # ---------------- REPORT INFORMATION ----------------
+
+    report_info = [
+        [
+            Paragraph("<b>Company Name</b>", meta_style),
+            ":",
+            Paragraph("Shekru Labs India Pvt Ltd", meta_style),
+        ],
+        [
+            Paragraph("<b>Period</b>", meta_style),
+            ":",
+            Paragraph(escape(period), meta_style),
+        ],
+        [
+            Paragraph("<b>Generated On</b>", meta_style),
+            ":",
+            Paragraph(now_ist().strftime("%Y-%m-%d %H:%M:%S"), meta_style),
+        ],
+        [
+            Paragraph("<b>Generated By</b>", meta_style),
+            ":",
+            Paragraph(escape(user.name or ""), meta_style),
+        ],
+    ]
+
+    info_table = Table(
+        report_info,
+        colWidths=[85, 10, table_width - 95],
+        hAlign="CENTER",
+    )
+
+    info_table.setStyle(TableStyle([
+        ("ALIGN", (0, 0), (0, -1), "LEFT"),
+        ("ALIGN", (1, 0), (1, -1), "CENTER"),
+        ("ALIGN", (2, 0), (2, -1), "LEFT"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+
+    elements.extend([
+        info_table,
+        Spacer(1, 12),
+    ])
+
+    # ---------------- TABLE HEADER ----------------
+
+    data = [[
+        Paragraph(escape(header), header_style)
+        for header in headers
+    ]]
+
+    data = [[
+        Paragraph(
+        "Project<br/>ID" if header == "Project ID" else escape(header),
+        header_style
+    )
+    for header in headers
+    ]]
+    # ---------------- TABLE ROWS ----------------
+
+    for task in tasks:
+        row = [
+            task.task_id,
+            task.title or "",
+            task.description or "",
+            get_status(task.status),
+            task.priority or "",
+            task.assigned_by_user.name if task.assigned_by_user else "",
+            task.assigned_to_user.name if task.assigned_to_user else "",
+            format_datetime(task.created_at),
+            format_date(task.start_date),
+            format_date(task.due_date),
+            task.project_id or "",
+        ]
+
+        data.append([
+            Paragraph(escape(str(value)), cell_style)
+            for value in row
+        ])
+
+    # ---------------- TASK TABLE ----------------
+
+    table = Table(
+        data,
+        colWidths=col_widths,
+        repeatRows=1,
+        hAlign="CENTER",
+    )
+
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D9DDE5")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("ALIGN", (0, 0), (-1, 0), "CENTER"),
+
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
+            colors.white,
+            colors.HexColor("#F2F2F2"),
+        ]),
+
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+
+        ("ALIGN", (0, 0), (0, -1), "CENTER"),
+        ("ALIGN", (3, 0), (4, -1), "CENTER"),
+        ("ALIGN", (7, 0), (10, -1), "CENTER"),
+
+        ("LEFTPADDING", (0, 0), (-1, -1), 3),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+
+    elements.append(table)
+
+    # ---------------- FOOTER CONSTANTS ----------------
+
+    COMPANY_NAME = "Shekru Labs India Pvt Ltd"
+    COMPANY_ADDRESS = (
+        "Office 2nd Floor, Manogat Appt., Treasure Park Road, "
+        "Sahakar Nagar, Pune, Maharashtra 411009"
+    )
+    COMPANY_WEBSITE = "www.shekruweb.com"
+    COMPANY_EMAIL = "hr@shekruweb.com"
+    COMPANY_PHONE = "+91 7776827177"
+
+    # ---------------- FOOTER ----------------
+
+    def draw_footer(canvas, doc_obj):
+        canvas.saveState()
+
+        footer_font_size = 8
+        horizontal_padding = 30
+        footer_line_thickness = 0.5
+        line_height = 11
+        spacing_between_line_and_text = 8
+        footer_bottom_padding = 15
+
+        first_line_parts = []
+
+        if COMPANY_ADDRESS:
+            first_line_parts.append(COMPANY_ADDRESS)
+        if COMPANY_WEBSITE:
+            first_line_parts.append(f"Website: {COMPANY_WEBSITE}")
+        if COMPANY_EMAIL:
+            first_line_parts.append(f"Email: {COMPANY_EMAIL}")
+        if COMPANY_PHONE:
+            first_line_parts.append(f"Contact: {COMPANY_PHONE}")
+
+        first_line_text = " | ".join(first_line_parts)
+
+        copyright_text = (
+            f"© {datetime.now().year} {COMPANY_NAME}. All rights reserved."
+        )
+
+        page_text = f"Page {canvas.getPageNumber()}"
+
+        canvas.setFont("Helvetica", footer_font_size)
+        canvas.setFillColor(colors.HexColor("#1e40af"))
+
+        canvas.setFont("Helvetica-Bold", footer_font_size)
+
+        page_num_width = canvas.stringWidth(
+            page_text,
+            "Helvetica-Bold",
+            footer_font_size,
+        )
+
+        canvas.setFont("Helvetica", footer_font_size)
+
+        available_width_line1 = (
+            page_size[0] - (horizontal_padding * 2)
+        )
+
+        spacing_between_copyright_and_page = 15
+
+        available_width_line2 = (
+            page_size[0]
+            - (horizontal_padding * 2)
+            - page_num_width
+            - spacing_between_copyright_and_page
+        )
+
+        first_line_final = first_line_text
+
+        if canvas.stringWidth(
+            first_line_text,
+            "Helvetica",
+            footer_font_size,
+        ) > available_width_line1:
+
+            parts = first_line_text.split(" | ")
+            wrapped_lines = []
+            current_line = ""
+
+            for part in parts:
+                separator = " | " if current_line else ""
+                test_line = current_line + separator + part
+
+                if canvas.stringWidth(
+                    test_line,
+                    "Helvetica",
+                    footer_font_size,
+                ) <= available_width_line1:
+                    current_line = test_line
+                else:
+                    if current_line:
+                        wrapped_lines.append(current_line)
+                    current_line = part
+
+            if current_line:
+                wrapped_lines.append(current_line)
+
+            first_line_final = (
+                wrapped_lines[0] if wrapped_lines else first_line_text
+            )
+
+        copyright_final = copyright_text
+
+        if canvas.stringWidth(
+            copyright_text,
+            "Helvetica",
+            footer_font_size,
+        ) > available_width_line2:
+
+            max_chars = int(
+                available_width_line2 / (footer_font_size * 0.6)
+            )
+
+            if len(copyright_text) > max_chars:
+                copyright_final = copyright_text[:max_chars - 3] + "..."
+
+        footer_text_bottom = footer_bottom_padding
+        footer_text_top = footer_text_bottom + line_height
+
+        footer_line_y = (
+            footer_text_top + spacing_between_line_and_text
+        )
+
+        canvas.setStrokeColor(colors.HexColor("#1e40af"))
+        canvas.setLineWidth(footer_line_thickness)
+
+        canvas.line(
+            horizontal_padding,
+            footer_line_y,
+            page_size[0] - horizontal_padding,
+            footer_line_y,
+        )
+
+        canvas.setFont("Helvetica", footer_font_size)
+        canvas.setFillColor(colors.HexColor("#1e40af"))
+
+        canvas.drawString(
+            horizontal_padding,
+            footer_text_top,
+            first_line_final,
+        )
+
+        canvas.drawString(
+            horizontal_padding,
+            footer_text_bottom,
+            copyright_final,
+        )
+
+        canvas.setFont("Helvetica-Bold", footer_font_size)
+        canvas.setFillColor(colors.HexColor("#1e40af"))
+
+        page_x = page_size[0] - horizontal_padding
+
+        canvas.drawRightString(
+            page_x,
+            footer_text_bottom,
+            page_text,
+        )
+
+        canvas.restoreState()
+
+    # ---------------- GENERATE PDF ----------------
+
+    doc.build(
+        elements,
+        onFirstPage=draw_footer,
+        onLaterPages=draw_footer,
+    )
+
+    buffer.seek(0)
+
+    return StreamingResponse(
+        buffer,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                'attachment; filename="EMS_Tasks_Report.pdf"'
+            )
+        },
+    )

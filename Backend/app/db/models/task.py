@@ -37,6 +37,12 @@ class Task(Base):
     notifications = relationship("TaskNotification", back_populates="task", cascade="all, delete-orphan")
     comments = relationship("TaskComment", back_populates="task", cascade="all, delete-orphan", order_by="TaskComment.created_at")
     project = relationship("Project", back_populates="tasks")
+    attachments = relationship(
+        "TaskAttachment",
+        back_populates="task",
+        cascade="all, delete-orphan",
+        order_by="TaskAttachment.created_at",
+    )
 
 
 class TaskHistory(Base):

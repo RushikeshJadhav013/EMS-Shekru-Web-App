@@ -4,6 +4,7 @@ from typing import List, Optional
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.core.pin_utils import validate_pin_for_set, validate_pin_format
+from app.utils.timezone import ISTDateTime
 
 
 class LoginPinRequest(BaseModel):
@@ -83,6 +84,6 @@ class LoginOptionsResponse(BaseModel):
     role: Optional[str] = None
     has_pin: bool
     pin_locked: bool
-    pin_locked_until: Optional[datetime] = None
+    pin_locked_until: Optional[ISTDateTime] = None
     available_methods: List[str]
     requires_pin_setup: bool = False

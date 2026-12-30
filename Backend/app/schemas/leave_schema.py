@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, field_validator, model_validator, constr
+from pydantic import BaseModel, Field, field_validator, model_validator, constr, computed_field
 from datetime import date, datetime, timedelta
 from typing import Optional, Literal
 
@@ -8,6 +8,7 @@ from app.utils.leave_validation import (
     is_unpaid_leave,
     validate_leave_shape,
 )
+from app.utils.timezone import ISTDateTime, today_ist
 
 
 class LeaveBase(BaseModel):
@@ -61,7 +62,7 @@ class LeaveBase(BaseModel):
             return v
         if v < date(2000, 1, 1):
             raise ValueError('Start date cannot be before year 2000')
-        if v < date.today() - timedelta(days=30):
+        if v < today_ist() - timedelta(days=30):
             raise ValueError('Cannot apply for leave more than 30 days in the past')
         return v
 
@@ -193,12 +194,17 @@ class LeaveBalanceItem(BaseModel):
     def validate_remaining(cls, v: int, info) -> int:
         """Validate remaining is consistent with allocated and used"""
         if 'allocated' in info.data and 'used' in info.data:
-            expected_remaining = info.data["allocated"] - info.data["used"]
+            expected_remaining = max(
+                info.data["allocated"] - info.data["used"],
+                0
+            )
+
             if v != expected_remaining:
                 raise ValueError(
                     f'Remaining days ({v}) does not match allocated ({info.data["allocated"]}) '
                     f'- used ({info.data["used"]})'
                 )
+
         return v
 
 
@@ -214,6 +220,30 @@ class LeaveNotificationOut(BaseModel):
     title: constr(min_length=1, max_length=255) = Field(..., description="Notification title")
     message: constr(min_length=1, max_length=1000) = Field(..., description="Notification message")
     is_read: bool = Field(..., description="Read status")
-    created_at: datetime = Field(..., description="Creation timestamp")
+    created_at: ISTDateTime = Field(..., description="Creation timestamp")
 
     model_config = {"from_attributes": True}
+
+    @computed_field
+    @property
+    def time_12h(self) -> str:
+        """12-hour clock format with AM/PM (e.g. '03:30 PM')"""
+        return self.created_at.strftime("%I:%M %p") if self.created_at else ""
+
+    @computed_field
+    @property
+    def formatted_created_at(self) -> str:
+        """Formatted date and 12-hour time (e.g. '04 Nov 2026, 03:30 PM')"""
+        return self.created_at.strftime("%d %b %Y, %I:%M %p") if self.created_at else ""
+
+class AdminEmployeeLeaveBalance(BaseModel):
+    user_id: int
+    employee_id: str
+    name: str
+    department: Optional[str] = None
+    role: Optional[str] = None
+    balances: list[LeaveBalanceItem]
+
+
+class AdminLeaveHistoryResponse(BaseModel):
+    employees: list[AdminEmployeeLeaveBalance]

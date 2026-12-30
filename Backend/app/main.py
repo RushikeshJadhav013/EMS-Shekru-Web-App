@@ -1,4 +1,6 @@
-from fastapi import FastAPI, Request, HTTPException, APIRouter, Depends
+from fastapi import FastAPI, Request, Response, HTTPException, APIRouter, Depends
+from pydantic import BaseModel
+from app.utils.timezone import now_ist_aware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
@@ -10,6 +12,10 @@ from sqlalchemy.orm import Session
 from app.db.database import engine, SessionLocal, Base
 from app.realtime.socketio_app import socket_app
 from app.dependencies import get_tenant_scope
+from app.routes.livekit_webhook_routes import router as livekit_webhook_router
+import asyncio
+from app.services.call_reliability import cleanup_retry_loop
+from app.services.meeting_reminder_service import meeting_reminder_loop
 
 # Import models so SQLAlchemy knows about all tables before create_all
 from app.db.models import (  # noqa: F401
@@ -31,14 +37,27 @@ from app.db.models import (  # noqa: F401
     project,
     project_member,
     meeting,
+    call,
     company,
     company_branch,
     branch_admin_assignment,
+    expense,
+    vendor,
+    expense_document,
+    task_comment,
+    task_attachment,
 )
+from app.db.models import call_reliability
+from app.db.models.vendor import Vendor
+from app.db.models.expense_document import ExpenseDocument
+
 from app.routes import (
     user_routes,
     attendance_routes,
     leave_routes,
+    expense_routes,
+    vendor_routes,
+    expense_document_routes,
     leave_calendar_routes,
     task_routes,
     task_comment_routes,
@@ -56,14 +75,17 @@ from app.routes import (
     company_branch_routes,
     branch_admin_assignment_routes,
     chat_routes,
+    call_routes,
     wfh_routes,
     salary_routes,  # Salary slip and increment letter routes
     interview_feedback_routes,
     project_routes,
     meeting_routes,
     project_meeting_routes,
+    task_attachment_routes,
 )
 from app.db.models.super_admin import SuperAdmin
+from app.core.config import settings
 import os
 
 
@@ -140,23 +162,26 @@ try:
             )
 
         # Check if 'project_id' exists on 'meetings' table; if not, add it
-        result = conn.execute(
-            text(
-                """
-                SELECT COUNT(*) AS cnt
-                FROM information_schema.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
-                  AND TABLE_NAME = 'meetings'
-                  AND COLUMN_NAME = 'project_id'
-                """
+        for col_name, col_ddl in (
+            ("project_id", "ALTER TABLE meetings ADD COLUMN project_id INT NULL"),
+            ("reminder_minutes", "ALTER TABLE meetings ADD COLUMN reminder_minutes INT NULL"),
+            ("reminder_sent_at", "ALTER TABLE meetings ADD COLUMN reminder_sent_at DATETIME NULL"),
+        ):
+            result = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = 'meetings'
+                      AND COLUMN_NAME = :col
+                    """
+                ),
+                {"col": col_name},
             )
-        )
-        row = result.first()
-        has_project_id = bool(row[0] if row else 0)
-        if not has_project_id:
-            conn.execute(
-                text("ALTER TABLE meetings ADD COLUMN project_id INT NULL")
-            )
+            row = result.first()
+            if not bool(row[0] if row else 0):
+                conn.execute(text(col_ddl))
 
         # Check if 'company_slug' exists on 'companies' table; if not, add it
         result = conn.execute(
@@ -178,6 +203,7 @@ try:
             )
 
         for col_name, col_ddl in (
+            ("alternate_phone", "ALTER TABLE users ADD COLUMN alternate_phone VARCHAR(20) NULL"),
             ("pin_hash", "ALTER TABLE users ADD COLUMN pin_hash VARCHAR(255) NULL"),
             ("is_pin_set", "ALTER TABLE users ADD COLUMN is_pin_set TINYINT(1) NOT NULL DEFAULT 0"),
             ("pin_set_at", "ALTER TABLE users ADD COLUMN pin_set_at DATETIME NULL"),
@@ -195,6 +221,31 @@ try:
                     """
                 ),
                 {"col": col_name},
+            )
+            col_row = col_result.first()
+            if not bool(col_row[0] if col_row else 0):
+                conn.execute(text(col_ddl))
+
+        for table_name, col_name, col_ddl in (
+            ("calls", "presenter_user_id", "ALTER TABLE calls ADD COLUMN presenter_user_id INT NULL"),
+            ("calls", "screen_share_generation", "ALTER TABLE calls ADD COLUMN screen_share_generation INT NOT NULL DEFAULT 0"),
+            ("call_participants", "deleted_at", "ALTER TABLE call_participants ADD COLUMN deleted_at DATETIME NULL"),
+            ("call_participants", "intentional_leave", "ALTER TABLE call_participants ADD COLUMN intentional_leave TINYINT(1) NOT NULL DEFAULT 0"),
+            ("chat_messages", "message_type", "ALTER TABLE chat_messages ADD COLUMN message_type VARCHAR(30) NOT NULL DEFAULT 'text'"),
+            ("chat_messages", "is_system_message", "ALTER TABLE chat_messages ADD COLUMN is_system_message TINYINT(1) NOT NULL DEFAULT 0"),
+            ("chat_messages", "call_id", "ALTER TABLE chat_messages ADD COLUMN call_id INT NULL"),
+        ):
+            col_result = conn.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM information_schema.COLUMNS
+                    WHERE TABLE_SCHEMA = DATABASE()
+                      AND TABLE_NAME = :tbl
+                      AND COLUMN_NAME = :col
+                    """
+                ),
+                {"tbl": table_name, "col": col_name},
             )
             col_row = col_result.first()
             if not bool(col_row[0] if col_row else 0):
@@ -263,6 +314,85 @@ def create_initial_super_admin():
     finally:
         db.close()
 
+# -------------------------------------------------
+# Call background workers
+# -------------------------------------------------
+
+_call_timeout_recovery_task = None
+_call_cleanup_retry_task = None
+_meeting_reminder_task = None
+
+
+@app.on_event("startup")
+async def start_call_background_workers():
+    global _call_timeout_recovery_task
+    global _call_cleanup_retry_task
+    global _meeting_reminder_task
+
+    # Call timeout recovery worker
+    if (
+        _call_timeout_recovery_task is None
+        or _call_timeout_recovery_task.done()
+    ):
+        _call_timeout_recovery_task = asyncio.create_task(
+            call_routes.call_timeout_recovery_loop()
+        )
+
+    # LiveKit cleanup retry worker
+    if (
+        _call_cleanup_retry_task is None
+        or _call_cleanup_retry_task.done()
+    ):
+        _call_cleanup_retry_task = asyncio.create_task(
+            cleanup_retry_loop()
+        )
+
+    # Meeting reminder scheduler worker
+    if (
+        _meeting_reminder_task is None
+        or _meeting_reminder_task.done()
+    ):
+        _meeting_reminder_task = asyncio.create_task(
+            meeting_reminder_loop()
+        )
+
+    print("✅ Call timeout recovery worker started")
+    print("✅ LiveKit cleanup retry worker started")
+    print("✅ Meeting reminder scheduler started")
+
+
+@app.on_event("shutdown")
+async def stop_call_background_workers():
+    global _call_timeout_recovery_task
+    global _call_cleanup_retry_task
+    global _meeting_reminder_task
+
+    tasks = [
+        _call_timeout_recovery_task,
+        _call_cleanup_retry_task,
+        _meeting_reminder_task,
+    ]
+
+    for task in tasks:
+        if task is not None and not task.done():
+            task.cancel()
+
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                print("Call background worker shutdown error:", repr(exc))
+
+    _call_timeout_recovery_task = None
+    _call_cleanup_retry_task = None
+    _meeting_reminder_task = None
+
+    print("✅ Call timeout recovery worker stopped")
+    print("✅ LiveKit cleanup retry worker stopped")
+    print("✅ Meeting reminder scheduler stopped")
+
+    
 # ✅ Serve static files (profile photos, selfies, etc.)
 os.makedirs("static", exist_ok=True)
 os.makedirs("static/profile_photos", exist_ok=True)
@@ -285,6 +415,15 @@ origins = [
     # "https://api-testing.staffly.space",    # Optional: backend domain (Swagger/tests)
     # "https://stafflysuperadmin.netlify.app"     # Super Admin frontend
 ]
+if not settings.is_production:
+    origins.extend([
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ])
 
 # Configure CORS middleware with detailed settings
 app.add_middleware(
@@ -301,6 +440,7 @@ app.add_middleware(
 # -------------------------------------------------------------------
 # Platform routers (no company_slug) — auth, companies, super-admin, etc.
 # -------------------------------------------------------------------
+app.include_router(livekit_webhook_router)
 app.include_router(auth_routes.router)
 app.include_router(super_admin_routes.router)
 app.include_router(subscription_routes.router)
@@ -322,9 +462,13 @@ tenant_router = APIRouter(
 tenant_router.include_router(user_routes.router)
 tenant_router.include_router(attendance_routes.router)
 tenant_router.include_router(leave_routes.router)
+tenant_router.include_router(expense_routes.router)
+tenant_router.include_router(vendor_routes.router)
+tenant_router.include_router(expense_document_routes.router)
 tenant_router.include_router(leave_calendar_routes.router)
 tenant_router.include_router(task_routes.router)
 tenant_router.include_router(task_comment_routes.router)
+tenant_router.include_router(task_attachment_routes.router)
 tenant_router.include_router(dashboard_routes.router)
 tenant_router.include_router(hiring_routes.router)
 tenant_router.include_router(interview_routes.router)
@@ -332,6 +476,7 @@ tenant_router.include_router(shift_routes.router)
 tenant_router.include_router(department_routes.router)
 tenant_router.include_router(report_routes.router)
 tenant_router.include_router(chat_routes.router)
+tenant_router.include_router(call_routes.router)
 tenant_router.include_router(wfh_routes.router)
 tenant_router.include_router(salary_routes.router)
 tenant_router.include_router(interview_feedback_routes.router)
@@ -341,6 +486,20 @@ tenant_router.include_router(project_meeting_routes.router)
 
 app.include_router(tenant_router)
 
+def _apply_cors_headers(request: Request, response: JSONResponse) -> JSONResponse:
+    """Attach valid CORS headers matching CORSMiddleware rules on error responses."""
+    request_origin = request.headers.get("origin")
+    if request_origin and request_origin in origins:
+        response.headers["Access-Control-Allow-Origin"] = request_origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
+    else:
+        response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
+    response.headers["Access-Control-Allow-Headers"] = "*"
+    return response
+
+
 # Global exception handlers to ensure CORS headers are always included
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
@@ -348,12 +507,8 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
         status_code=exc.status_code,
         content=jsonable_encoder({"detail": exc.detail}),
     )
-    # Add CORS headers to error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
+    return _apply_cors_headers(request, response)
+
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -368,52 +523,16 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
     content = jsonable_encoder({"detail": safe_errors, "body": exc.body})
     response = JSONResponse(status_code=422, content=content)
-    # Add CORS headers to validation error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
+    return _apply_cors_headers(request, response)
+
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
     response = JSONResponse(
         status_code=500,
-        content={"detail": "Internal server error", "error": str(exc)}
+        content={"detail": "Internal server error", "error": str(exc)},
     )
-    # Add CORS headers to general error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
-
-# Global exception handlers to ensure CORS headers are always included
-@app.exception_handler(StarletteHTTPException)
-async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    response = JSONResponse(
-        status_code=exc.status_code,
-        content=jsonable_encoder({"detail": exc.detail}),
-    )
-    # Add CORS headers to error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
-
-@app.exception_handler(Exception)
-async def general_exception_handler(request: Request, exc: Exception):
-    response = JSONResponse(
-        status_code=500,
-        content={"detail": "Internal server error", "error": str(exc)}
-    )
-    # Add CORS headers to general error responses
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "*"
-    response.headers["Access-Control-Allow-Credentials"] = "true"
-    return response
+    return _apply_cors_headers(request, response)
 
 @app.get("/")
 async def home():
@@ -443,3 +562,25 @@ async def test_task_notifications_cors():
 async def test_shift_notifications_cors():
     """Preflight handler for shift notifications"""
     return {"message": "CORS preflight successful for shift notifications"}
+
+
+class ServerTimeResponse(BaseModel):
+    server_time: str
+    timezone: str
+    offset: str
+
+
+@app.get(
+    "/server-time",
+    response_model=ServerTimeResponse,
+    tags=["Time"],
+    summary="Get authoritative server time in IST",
+)
+async def get_server_time(response: Response):
+    """Return current server time in Asia/Kolkata (+05:30) without caching."""
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "server_time": now_ist_aware().isoformat(timespec="seconds"),
+        "timezone": "Asia/Kolkata",
+        "offset": "+05:30",
+    }

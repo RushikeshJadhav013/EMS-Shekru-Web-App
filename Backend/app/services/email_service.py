@@ -92,6 +92,50 @@ def send_otp_email(email: str, otp: int, environment_info: dict = None):
         logger.error(f"Failed to send OTP email to {email}: {str(e)}")
         return False
 
+def send_employee_email(email: str, subject: str, message: str) -> bool:
+    """Send an individual employee email or log it in testing mode."""
+
+    if not settings.should_send_email:
+        logger.info(f"[{settings.ENVIRONMENT.upper()}] Employee email for {email}")
+
+        print(f"\n🔧 [{settings.ENVIRONMENT.upper()}] EMPLOYEE EMAIL")
+        print(f"📧 To: {email}")
+        print(f"📝 Subject: {subject}")
+        print(f"💬 Message: {message}")
+        print(f"🌍 Environment: {settings.ENVIRONMENT}")
+        print("=" * 50)
+
+        return True
+
+    if not all([
+        settings.SMTP_HOST,
+        settings.SMTP_USERNAME,
+        settings.SMTP_PASSWORD,
+        settings.SMTP_FROM_EMAIL,
+    ]):
+        logger.error("SMTP settings are not configured")
+        return False
+
+    try:
+        msg = MIMEMultipart()
+        msg["From"] = settings.SMTP_FROM_EMAIL
+        msg["To"] = email
+        msg["Subject"] = subject
+
+        msg.attach(MIMEText(message, "plain", "utf-8"))
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
+            server.send_message(msg)
+
+        logger.info(f"Employee email sent successfully to {email}")
+        return True
+
+    except Exception as e:
+        logger.error(f"Failed to send employee email to {email}: {str(e)}")
+        return False
+
 def test_email_configuration():
     """Test email configuration (for development/testing)"""
     if settings.is_production:
