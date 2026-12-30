@@ -2312,6 +2312,7 @@ def get_active_call_for_recovery(
     initiator = db.query(User).filter(User.user_id == call.initiated_by).first()
     chat = db.query(ChatSession).filter(ChatSession.chat_id == call.chat_id).first()
     is_initiator = int(call.initiated_by) == int(current_user.user_id)
+    has_connected_or_accepted = is_initiator or participant.status in ("accepted", "joined", "left")
     can_rejoin = is_initiator or participant.status in ("accepted", "joined", "left", "missed")
     is_intentional_leave = bool(getattr(participant, "intentional_leave", False))
 
@@ -2330,7 +2331,7 @@ def get_active_call_for_recovery(
             is_creator=is_initiator,
             participant_status=participant.status,
             can_rejoin=can_rejoin,
-            can_auto_rejoin=bool(can_rejoin and not is_intentional_leave),
+            can_auto_rejoin=bool(has_connected_or_accepted and not is_intentional_leave),
             is_intentional_leave=is_intentional_leave,
             presenter_user_id=call.presenter_user_id,
             lock_generation=int(getattr(call, "screen_share_generation", 0) or 0),
