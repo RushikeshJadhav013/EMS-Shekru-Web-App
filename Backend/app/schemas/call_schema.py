@@ -73,8 +73,10 @@ class ActiveCallInfoOut(BaseModel):
     room_name: str
     initiated_by: int
     initiator_name: Optional[str] = None
+    is_creator: bool
     participant_status: str
     can_rejoin: bool
+    can_auto_rejoin: bool
     is_intentional_leave: bool
     presenter_user_id: Optional[int] = None
     lock_generation: int = 0
@@ -86,3 +88,18 @@ class ActiveCallInfoOut(BaseModel):
 class ActiveCallResponse(BaseModel):
     has_active_call: bool
     call: Optional[ActiveCallInfoOut] = None
+
+
+class ParticipantMuteResponse(BaseModel):
+    call_id: int
+    target_user_id: int
+    muted: bool = True
+    already_muted: bool = False
+    track_source: str = "microphone"
+
+
+class MuteAllResponse(BaseModel):
+    call_id: int
+    muted_user_ids: List[int] = Field(default_factory=list)
+    skipped_user_ids: List[int] = Field(default_factory=list)
+    failed_user_ids: List[int] = Field(default_factory=list)

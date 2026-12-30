@@ -29,6 +29,7 @@ class GroupChatMemberOut(BaseModel):
 
 class MessageSchema(BaseModel):
     id: str
+    message_id: Optional[str] = None
     sender_id: int
     content: str
     timestamp: float
@@ -36,14 +37,32 @@ class MessageSchema(BaseModel):
     read_by: Optional[List[int]] = []
     # Display-only: message time in IST (HH:MM:SS)
     time_ist: Optional[str] = None
+    message_type: str = "text"
+    is_system_message: bool = False
+    is_editable: bool = True
     # Optional attachment metadata for documents shared in chat
     file_url: Optional[str] = None
     file_name: Optional[str] = None
     file_type: Optional[str] = None
     file_size: Optional[int] = None
+    # Structured call log metadata (present when message_type == "call_log")
+    call_id: Optional[int] = None
+    call_type: Optional[str] = None
+    call_mode: Optional[str] = None
+    call_status: Optional[str] = None
+    participant_status: Optional[str] = None
+    initiator_name: Optional[str] = None
+    duration_seconds: Optional[int] = None
+    started_at: Optional[str] = None
+    connected_at: Optional[str] = None
+    ended_at: Optional[str] = None
+    can_rejoin: Optional[bool] = None
 
 class CreateMessagePayload(BaseModel):
     content: constr(strip_whitespace=True, min_length=1)
+    message_type: Optional[str] = None
+    is_system_message: Optional[bool] = None
+    call_id: Optional[int] = None
 
 class EditMessagePayload(BaseModel):
     content: constr(strip_whitespace=True, min_length=1)

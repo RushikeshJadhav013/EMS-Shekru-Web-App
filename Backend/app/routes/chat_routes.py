@@ -15,6 +15,7 @@ from app.dependencies import get_current_user, get_tenant_scope, require_roles
 from app.db.database import get_db, SessionLocal
 from app.db.models.user import User
 from app.db.models.chat import ChatSession, ChatMember, ChatMessage
+from app.db.models.call import Call, CallParticipant
 from app.db.models.notification import ChatNotification
 from app.schemas.chat_schema import (
     ChatUserSchema,
@@ -31,6 +32,7 @@ from app.schemas.chat_schema import (
     EditMessagePayload,
 )
 from app.services.chat_service import conversation_id
+from app.services.call_chat_log import build_call_log_metadata
 from app.realtime.socketio_app import (
     emit_chat_new_message,
     emit_chat_user_notification,
@@ -181,7 +183,19 @@ def _assert_chat_member_in_scope(db: Session, *, chat_id: str, current: User, sc
 
 
 
-def _message_to_dict(m: ChatMessage) -> dict:
+def _extract_call_id(m: ChatMessage) -> Optional[int]:
+    cid = getattr(m, "call_id", None)
+    if cid is not None:
+        return int(cid)
+    msg_id = str(getattr(m, "msg_id", "") or "")
+    if msg_id.startswith("call-event-"):
+        tail = msg_id[len("call-event-"):]
+        if tail.isdigit():
+            return int(tail)
+    return None
+
+
+def _message_to_dict(m: ChatMessage, *, call_meta: Optional[dict] = None) -> dict:
     # Store timestamp as UTC datetime in DB, but the API/Frontend expects unix-epoch seconds
     # in `timestamp` for backwards compatibility.
     time_ist = ""
@@ -208,20 +222,38 @@ def _message_to_dict(m: ChatMessage) -> dict:
         timestamp_epoch = 0.0
         timestamp_ist_iso = ""
 
+    raw_type = getattr(m, "message_type", None)
+    is_system = (
+        bool(getattr(m, "is_system_message", False))
+        or str(m.msg_id).startswith("call-event-")
+        or (raw_type in ("call_log", "call_chat_log"))
+    )
+    resolved_type = "call_log" if is_system else (raw_type or ("file" if m.file_url else "text"))
+
     d = {
         "id": m.msg_id,
+        "message_id": m.msg_id,
         "sender_id": m.sender_id,
         "content": m.content or "",
         "timestamp": timestamp_epoch,
         "timestamp_ist": timestamp_ist_iso or None,
         "read_by": list(m.read_by) if m.read_by is not None else [],
         "time_ist": time_ist,
+        "message_type": resolved_type,
+        "is_system_message": is_system,
+        "is_editable": not is_system,
     }
     if m.file_url:
         d["file_url"] = m.file_url
         d["file_name"] = m.file_name
         d["file_type"] = m.file_type
         d["file_size"] = m.file_size
+    if call_meta:
+        d.update(call_meta)
+    elif is_system:
+        inferred_cid = _extract_call_id(m)
+        if inferred_cid is not None:
+            d["call_id"] = inferred_cid
     return d
 
 
@@ -703,6 +735,18 @@ async def send_message(
     scope: dict = Depends(get_tenant_scope),
 ):
     validated_content = validate_chat_content(payload.content)
+    if (
+        payload.is_system_message is True
+        or payload.call_id is not None
+        or (
+            payload.message_type is not None
+            and str(payload.message_type).strip().lower() in ("call_log", "call_chat_log", "system")
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Users cannot create system call log messages",
+        )
     if chat_type not in ("group", "private"):
         raise HTTPException(400, "Invalid chat_type")
 
@@ -717,6 +761,9 @@ async def send_message(
             content=validated_content,
             timestamp=ts,
             read_by=[current.user_id],
+            message_type="text",
+            is_system_message=False,
+            call_id=None,
         )
         db.add(row)
         # Ensure parent message row exists before child chat_notifications inserts.
@@ -784,6 +831,9 @@ async def send_message_with_file(
             file_name=file_name,
             file_type=file_type,
             file_size=file_size,
+            message_type="file",
+            is_system_message=False,
+            call_id=None,
         )
         db.add(row)
         # Ensure parent message row exists before child chat_notifications inserts.
@@ -838,7 +888,46 @@ def fetch_messages(
             q = q.filter(ChatMessage.timestamp < before_dt)
         rows = q.limit(limit).all()
 
-    return [_message_to_dict(m) for m in rows]
+        call_ids = {cid for cid in (_extract_call_id(m) for m in rows) if cid is not None}
+        calls_by_id: dict[int, Call] = {}
+        part_status_by_cid: dict[int, str] = {}
+        initiator_names_by_uid: dict[int, str] = {}
+        if call_ids:
+            calls_list = db.query(Call).filter(Call.call_id.in_(call_ids)).all()
+            calls_by_id = {c.call_id: c for c in calls_list}
+            part_rows = (
+                db.query(CallParticipant.call_id, CallParticipant.status)
+                .filter(
+                    CallParticipant.call_id.in_(call_ids),
+                    CallParticipant.user_id == current.user_id,
+                )
+                .all()
+            )
+            part_status_by_cid = {int(cid): st for cid, st in part_rows}
+            init_uids = {int(c.initiated_by) for c in calls_list if c.initiated_by is not None}
+            if init_uids:
+                initiator_names_by_uid = {
+                    int(u.user_id): (u.name or str(u.user_id))
+                    for u in db.query(User).filter(User.user_id.in_(init_uids)).all()
+                }
+
+        hydrated = []
+        for m in rows:
+            cid = _extract_call_id(m)
+            c_obj = calls_by_id.get(cid) if cid is not None else None
+            c_meta = (
+                build_call_log_metadata(
+                    c_obj,
+                    chat_type=chat_type,
+                    initiator_name=initiator_names_by_uid.get(int(c_obj.initiated_by)),
+                    participant_status=part_status_by_cid.get(c_obj.call_id),
+                )
+                if c_obj is not None
+                else None
+            )
+            hydrated.append(_message_to_dict(m, call_meta=c_meta))
+
+    return hydrated
 
 
 @router.post("/{chat_type}/{chat_id}/messages/{msg_id}/read")
@@ -1072,6 +1161,15 @@ async def edit_message(
         )
         if not msg:
             raise HTTPException(404, "Message not found")
+        if (
+            bool(getattr(msg, "is_system_message", False))
+            or str(msg.msg_id).startswith("call-event-")
+            or getattr(msg, "message_type", None) in ("call_log", "call_chat_log")
+        ):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "System call log messages cannot be edited",
+            )
         now_ts = datetime.now(timezone.utc).replace(tzinfo=None)
         if msg.sender_id != current.user_id:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "You can only edit your own messages")

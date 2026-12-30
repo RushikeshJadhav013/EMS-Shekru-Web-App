@@ -22,6 +22,8 @@ from app.schemas.call_schema import (
     CallHistoryDeleteRequest,
     CallStartRequest,
     CallTokenResponse,
+    MuteAllResponse,
+    ParticipantMuteResponse,
     ScreenShareResponse,
 )
 from app.core.config import settings
@@ -55,6 +57,37 @@ STALE_CALL_MIN_AGE_MINUTES = 5
 STALE_CALL_HARD_MAX_AGE_HOURS = 24
 
 _ringing_timeout_tasks: dict[int, asyncio.Task] = {}
+_mute_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+
+def _get_mute_lock(call_id: int, user_id: int) -> asyncio.Lock:
+    key = (int(call_id), int(user_id))
+    lock = _mute_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _mute_locks[key] = lock
+    return lock
+
+
+def _find_microphone_tracks(participant_info) -> list:
+    tracks = getattr(participant_info, "tracks", None) or []
+    return [
+        t
+        for t in tracks
+        if getattr(t, "source", None) == api.TrackSource.MICROPHONE and getattr(t, "sid", None)
+    ]
+
+
+def _is_livekit_not_found(exc: Exception) -> bool:
+    status_code = getattr(exc, "status", None)
+    code = str(getattr(exc, "code", "") or "").lower()
+    msg = str(exc).lower()
+    return status_code == 404 or "not_found" in code or "not found" in msg or "does not exist" in msg
+
+
+def _is_livekit_rate_limited(exc: Exception) -> bool:
+    status_code = getattr(exc, "status", None)
+    return status_code == 429 or "429" in str(exc) or "rate limit" in str(exc).lower()
 
 
 # ============================================================
@@ -970,6 +1003,13 @@ async def start_call(
         .with_for_update()
         .all()
     )
+    for prev_call, prev_part in prior_rows:
+        if prev_call.status == "active" and prev_part.status == "joined":
+            raise HTTPException(
+                status_code=409,
+                detail="You are already in an active call. Leave or end it before starting a new call.",
+            )
+
     recon_now = now_ist()
     for prev_call, prev_part in prior_rows:
         if prev_part.status == "joined":
@@ -1943,6 +1983,292 @@ async def stop_screen_share(
 
 
 # ============================================================
+# HOST PARTICIPANT MICROPHONE MODERATION (MUTE ONLY)
+# ============================================================
+
+async def _emit_participant_muted(call_id: int, target_user_id: int, host_user_id: int) -> None:
+    await _safe_emit(
+        int(target_user_id),
+        "call:participant_muted",
+        {
+            "event_id": str(uuid.uuid4()),
+            "call_id": int(call_id),
+            "target_user_id": int(target_user_id),
+            "muted_by_user_id": int(host_user_id),
+            "track_source": "microphone",
+            "reason": "host_mute",
+            "timestamp_ist": to_ist_iso(now_ist()),
+        },
+    )
+
+
+@router.post("/{call_id}/participants/{user_id}/mute", response_model=ParticipantMuteResponse)
+async def mute_call_participant(
+    call_id: int,
+    user_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Allow the call creator/host to mute another participant's microphone track server-side."""
+    _check_livekit_config()
+    call, _ = _get_call_for_user(db, call_id, current_user, scope)
+
+    if int(call.initiated_by) != int(current_user.user_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the call creator can mute participants",
+        )
+
+    if call.status not in ACTIVE_CALL_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail="Call is no longer active",
+        )
+
+    if int(user_id) == int(current_user.user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Host cannot mute themselves via this endpoint",
+        )
+
+    target_participant = (
+        db.query(CallParticipant)
+        .filter(
+            CallParticipant.call_id == call_id,
+            CallParticipant.user_id == int(user_id),
+        )
+        .first()
+    )
+    if not target_participant:
+        raise HTTPException(
+            status_code=404,
+            detail="Target user is not a participant in this call",
+        )
+
+    if target_participant.status != "joined":
+        raise HTTPException(
+            status_code=409,
+            detail="Target participant is not currently connected in this call",
+        )
+
+    room_name = call.room_name
+    mute_lock = _get_mute_lock(call_id, int(user_id))
+    async with mute_lock:
+        lkapi = None
+        try:
+            lkapi = api.LiveKitAPI(
+                settings.LIVEKIT_URL,
+                settings.LIVEKIT_API_KEY,
+                settings.LIVEKIT_API_SECRET,
+            )
+            try:
+                p_info = await lkapi.room.get_participant(
+                    api.RoomParticipantIdentity(
+                        room=room_name,
+                        identity=str(int(user_id)),
+                    )
+                )
+            except Exception as exc:
+                if _is_livekit_not_found(exc):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Target participant is not connected to the LiveKit room",
+                    ) from exc
+                if _is_livekit_rate_limited(exc):
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Calling moderation service is rate limited; try again shortly",
+                    ) from exc
+                logger.exception("LiveKit get_participant failed: call_id=%s user_id=%s", call_id, user_id)
+                raise HTTPException(
+                    status_code=502,
+                    detail="Unable to query participant tracks from LiveKit",
+                ) from exc
+
+            mic_tracks = _find_microphone_tracks(p_info)
+            if not mic_tracks:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Target participant does not have an active published microphone track",
+                )
+
+            unmuted_tracks = [t for t in mic_tracks if not bool(getattr(t, "muted", False))]
+            if not unmuted_tracks:
+                return ParticipantMuteResponse(
+                    call_id=call_id,
+                    target_user_id=int(user_id),
+                    muted=True,
+                    already_muted=True,
+                    track_source="microphone",
+                )
+
+            for track in unmuted_tracks:
+                try:
+                    await lkapi.room.mute_published_track(
+                        api.MuteRoomTrackRequest(
+                            room=room_name,
+                            identity=str(int(user_id)),
+                            track_sid=track.sid,
+                            muted=True,
+                        )
+                    )
+                except Exception as exc:
+                    if _is_livekit_rate_limited(exc):
+                        raise HTTPException(
+                            status_code=429,
+                            detail="Calling moderation service is rate limited; try again shortly",
+                        ) from exc
+                    if _is_livekit_not_found(exc):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Target microphone track is no longer available",
+                        ) from exc
+                    logger.exception("LiveKit mute_published_track failed: call_id=%s user_id=%s", call_id, user_id)
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Failed to mute participant microphone in LiveKit",
+                    ) from exc
+        finally:
+            await _close_livekit_client(lkapi)
+
+    await _emit_participant_muted(call_id, int(user_id), int(current_user.user_id))
+
+    return ParticipantMuteResponse(
+        call_id=call_id,
+        target_user_id=int(user_id),
+        muted=True,
+        already_muted=False,
+        track_source="microphone",
+    )
+
+
+@router.post("/{call_id}/mute-all", response_model=MuteAllResponse)
+async def mute_all_call_participants(
+    call_id: int,
+    current_user: User = Depends(get_current_user),
+    scope: dict = Depends(get_tenant_scope),
+    db: Session = Depends(get_db),
+):
+    """Allow the group call creator/host to mute all connected non-host participants' microphone tracks."""
+    _check_livekit_config()
+    call, _ = _get_call_for_user(db, call_id, current_user, scope)
+
+    if int(call.initiated_by) != int(current_user.user_id):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the call creator can mute all participants",
+        )
+
+    if call.status not in ACTIVE_CALL_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail="Call is no longer active",
+        )
+
+    chat = db.query(ChatSession).filter(ChatSession.chat_id == call.chat_id).first()
+    if not chat or chat.chat_type != "group":
+        raise HTTPException(
+            status_code=400,
+            detail="Mute all is only available for group calls",
+        )
+
+    non_host_participants = (
+        db.query(CallParticipant)
+        .filter(
+            CallParticipant.call_id == call_id,
+            CallParticipant.user_id != current_user.user_id,
+        )
+        .all()
+    )
+
+    muted_user_ids: list[int] = []
+    skipped_user_ids: list[int] = []
+    failed_user_ids: list[int] = []
+
+    room_name = call.room_name
+    lkapi = None
+    try:
+        lkapi = api.LiveKitAPI(
+            settings.LIVEKIT_URL,
+            settings.LIVEKIT_API_KEY,
+            settings.LIVEKIT_API_SECRET,
+        )
+        try:
+            room_resp = await lkapi.room.list_participants(
+                api.ListParticipantsRequest(room=room_name)
+            )
+        except Exception as exc:
+            if _is_livekit_rate_limited(exc):
+                raise HTTPException(
+                    status_code=429,
+                    detail="Calling moderation service is rate limited; try again shortly",
+                ) from exc
+            logger.exception("LiveKit list_participants failed during mute-all: call_id=%s", call_id)
+            raise HTTPException(
+                status_code=502,
+                detail="Unable to list connected participants from LiveKit",
+            ) from exc
+
+        connected_by_uid: dict[int, object] = {}
+        for p in getattr(room_resp, "participants", None) or []:
+            ident = str(getattr(p, "identity", "") or "").strip()
+            if ident.isdigit():
+                connected_by_uid[int(ident)] = p
+
+        for part in non_host_participants:
+            uid = int(part.user_id)
+            if part.status != "joined" or uid not in connected_by_uid:
+                skipped_user_ids.append(uid)
+                continue
+
+            mic_tracks = _find_microphone_tracks(connected_by_uid[uid])
+            unmuted_tracks = [t for t in mic_tracks if not bool(getattr(t, "muted", False))]
+            if not mic_tracks or not unmuted_tracks:
+                skipped_user_ids.append(uid)
+                continue
+
+            mute_ok = True
+            for track in unmuted_tracks:
+                try:
+                    await lkapi.room.mute_published_track(
+                        api.MuteRoomTrackRequest(
+                            room=room_name,
+                            identity=str(uid),
+                            track_sid=track.sid,
+                            muted=True,
+                        )
+                    )
+                except Exception:
+                    mute_ok = False
+                    logger.exception("Mute-all track mute failed: call_id=%s user_id=%s", call_id, uid)
+                    break
+
+            if mute_ok:
+                muted_user_ids.append(uid)
+            else:
+                failed_user_ids.append(uid)
+    finally:
+        await _close_livekit_client(lkapi)
+
+    if muted_user_ids:
+        await asyncio.gather(
+            *(
+                _emit_participant_muted(call_id, uid, int(current_user.user_id))
+                for uid in muted_user_ids
+            ),
+            return_exceptions=True,
+        )
+
+    return MuteAllResponse(
+        call_id=call_id,
+        muted_user_ids=sorted(muted_user_ids),
+        skipped_user_ids=sorted(skipped_user_ids),
+        failed_user_ids=sorted(failed_user_ids),
+    )
+
+
+# ============================================================
 # ACTIVE CALL RECOVERY
 # ============================================================
 
@@ -1987,6 +2313,7 @@ def get_active_call_for_recovery(
     chat = db.query(ChatSession).filter(ChatSession.chat_id == call.chat_id).first()
     is_initiator = int(call.initiated_by) == int(current_user.user_id)
     can_rejoin = is_initiator or participant.status in ("accepted", "joined", "left", "missed")
+    is_intentional_leave = bool(getattr(participant, "intentional_leave", False))
 
     return ActiveCallResponse(
         has_active_call=True,
@@ -2000,9 +2327,11 @@ def get_active_call_for_recovery(
             room_name=call.room_name,
             initiated_by=call.initiated_by,
             initiator_name=initiator.name if initiator else str(call.initiated_by),
+            is_creator=is_initiator,
             participant_status=participant.status,
             can_rejoin=can_rejoin,
-            is_intentional_leave=bool(getattr(participant, "intentional_leave", False)),
+            can_auto_rejoin=bool(can_rejoin and not is_intentional_leave),
+            is_intentional_leave=is_intentional_leave,
             presenter_user_id=call.presenter_user_id,
             lock_generation=int(getattr(call, "screen_share_generation", 0) or 0),
             started_at=call.started_at,

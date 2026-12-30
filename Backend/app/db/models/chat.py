@@ -124,6 +124,9 @@ class ChatMessage(Base):
     file_name = Column(String(512), nullable=True)
     file_type = Column(String(255), nullable=True)
     file_size = Column(Integer, nullable=True)
+    message_type = Column(String(30), nullable=False, default="text")
+    is_system_message = Column(Boolean, nullable=False, default=False)
+    call_id = Column(Integer, nullable=True, index=True)
 
     chat_session = relationship("ChatSession", back_populates="messages")
 
